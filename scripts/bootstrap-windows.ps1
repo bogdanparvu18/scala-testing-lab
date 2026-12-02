@@ -1101,19 +1101,25 @@ function Install-FreshRepo([string]$Name, [string]$BranchName, [string]$Reason) 
     $parent = Split-Path -Parent $directory
     New-Item -ItemType Directory -Path $parent -Force | Out-Null
     $stage = Join-Path $parent ('.bootstrap-' + $Name + '-' + [guid]::NewGuid().ToString('N'))
+    $cloneVerified = $false
     Write-Host "${Name}: $Reason. Preparing origin/$BranchName."
     try {
         Run { git.exe clone --branch $BranchName -- $url $stage } | Out-Host
         $expected = (Run { git.exe -C $stage rev-parse "refs/remotes/origin/$BranchName" }).Trim()
         $after = (Run { git.exe -C $stage rev-parse HEAD }).Trim()
         if ($after -ne $expected) { throw "$Name clone does not match origin/$BranchName." }
+        $cloneVerified = $true
         # Directory.Move refuses an existing destination, including a concurrent copy.
         [IO.Directory]::Move($stage, $directory)
         return @{ repository = $Name; path = $directory; branch = $BranchName; before = $null; after = $after; action = 'clone'; backupPath = $null; reason = $Reason }
     } finally {
         if (Test-Path -LiteralPath $stage) {
-            try { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop }
-            catch { Write-Warning "Temporary clone could not be removed: $stage" }
+            if ($cloneVerified) {
+                Write-Warning "Verified temporary clone preserved at '$stage' because it could not be moved to '$directory'."
+            } else {
+                try { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop }
+                catch { Write-Warning "Temporary clone could not be removed: $stage" }
+            }
         }
     }
 }
