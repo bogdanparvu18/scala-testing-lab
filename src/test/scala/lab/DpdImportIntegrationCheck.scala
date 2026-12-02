@@ -103,6 +103,12 @@ object DpdImportIntegrationCheck extends ZIOAppDefault:
       _ <- DpdStore.importArchive(db, wrong, "different strength")
       refused <- store.catalogDefault(ProductSearchQuery(release, "aceta", 1))
       _ <- ZIO.attempt(require(refused.item.isEmpty && refused.status == "unsupported"))
+      _ <- execute(db, "DELETE FROM health_canada_dpd.snapshot")
+      noDpd <- store.catalogDefault(ProductSearchQuery(release, "auroracatalogreadinessprobe", 1)).either
+      _ <- ZIO.attempt(require(noDpd.left.toOption.exists {
+        case failure: ProductSearchFailure => failure.code == "DPD_UNAVAILABLE"
+        case _ => false
+      }, "A missing DPD import must fail the catalog readiness check even for an unknown name"))
     yield ()
 
   def run = ZIO.scoped {
