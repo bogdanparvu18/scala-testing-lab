@@ -23,10 +23,7 @@ Configure the companion VS Code extension:
   "clinicalDsl.rxnorm.searchEnabled": true,
   "clinicalDsl.rxnorm.searchUrl": "http://127.0.0.1:8765",
   "clinicalDsl.rxnorm.release": "2026-10-05",
-  "clinicalDsl.rxnorm.defaultProducts": {
-    "Tylenol": { "rxcui": "209459", "din": "00559407", "substances": ["acetaminophen"], "default": true },
-    "aspirin": { "rxcui": "198471", "din": "02150336" }
-  }
+  "clinicalDsl.rxnorm.defaultProducts": {}
 }
 ```
 
@@ -38,7 +35,7 @@ The service's PostgreSQL credentials come from its environment, not from the ext
 GET /products?release=2026-10-05&q=aspi&limit=20
 ```
 
-The free catalog list remains available through `/products`. For inline completion, the companion extension calls `/default-product?release=…&q=…` for a typed ingredient or brand. The response specifies the normalized query, release and status (`selected`, `not-found`, `ambiguous` or `unsupported`). A selection includes its exact RxCUI, DIN, official display, ingredient names, route and supported strength. A workspace can pin an exact presentation using `clinicalDsl.rxnorm.defaultProducts`. Pins are optional.
+The free catalog list remains available through `/products`. For inline completion, the companion extension calls `/default-product?release=…&q=…` for a typed ingredient or brand. The response specifies the normalized query, release and status (`selected`, `not-found`, `ambiguous` or `unsupported`). A selection includes its exact RxCUI, DIN, official display, ingredient names, route and supported strength. GET and POST both accept an optional `strength` query parameter, for example `q=tyl&strength=500%20mg`. The catalog filters eligible presentations by the requested mass before ranking. Confirmation reuses that strength and pins the RxCUI. The extension ships with an empty preference map. Existing workspace pins are optional for unqualified searches.
 
 The `/products` endpoint returns `schemaVersion`, `release`, normalized `query`, `items`, and `hasMore`. Each item has string fields `rxcui`, `display`, `tty`, and `release`. Only **SCD/SBD** concepts are returned, including products matched through imported synonyms. RxCUIs remain strings.
 
@@ -48,9 +45,9 @@ The endpoint accepts no document or patient payload, performs no binding writes,
 
 ## Persisted selection
 
-Type an ingredient or brand prefix on a new line in a trusted VS Code workspace. For example, type `ibu` for ibuprofen, or `tyl` or `tyle` for Tylenol. Once the local service verifies the product and its source, the editor previews the declaration. Press **Tab** to insert it as editable text. The Medication name comes from the product’s RxNorm ingredients. Existing same-file Plan references follow a renamed declaration.
+Type an ingredient or brand prefix on a new line in a trusted VS Code workspace. Type `ibu` or `tyl` to search by name alone. To request a particular product strength, type `tyl 500mg` or `aspirin 500 mg` on a new line. The number in this search identifies the strength of the product. Once the local service verifies the product and its source, the editor previews the declaration. Press **Tab** to insert it as editable text. The Medication name comes from the product’s RxNorm ingredients. Existing same-file Plan references follow a renamed declaration.
 
-For the configured Tylenol Extra Strength tablet and the cached English monograph described below, the editable declaration is
+With empty workspace settings, `tyl 500mg` requests a 500 mg Tylenol tablet. For the Extra Strength presentation described below the editable declaration is
 
 ```text
 Medication acetaminophen: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
@@ -107,7 +104,7 @@ Run the usual Scala suite with `sbt test`, and the bridge tests with `LANGIUM_RO
 
 ## Canadian product selection and monographs
 
-The shipped Tylenol shortcut refers to **TYLENOL EXTRA STRENGTH**, DIN `00559407`. Its catalog presentation provides the strength and route. For this DIN, the dosage passage on page 14 of the July 3, 2024 English monograph gives the source for the editable dose and interval shown above. The passage also specifies the applicable age group, dose range and limits. [Canadian prescribing information](https://pdf.hres.ca/dpd_pm/00076531.PDF#page=14).
+The Canadian 500 mg Tylenol presentation in this example is **TYLENOL EXTRA STRENGTH**, DIN `00559407`. Its catalog presentation provides the strength and route. For this DIN, the dosage passage on page 14 of the July 3, 2024 English monograph gives the source for the editable dose and interval shown above. The passage also specifies the applicable age group, dose range and limits. [Canadian prescribing information](https://pdf.hres.ca/dpd_pm/00076531.PDF#page=14).
 
 | Action | Lookup |
 | --- | --- |
@@ -117,7 +114,7 @@ The shipped Tylenol shortcut refers to **TYLENOL EXTRA STRENGTH**, DIN `00559407
 | Preview and accept | While the user types, the trusted extension can start verification and a first-use download in the background. Tab accepts the displayed product and inserts editable fields. Requests use the loopback service and the `X-Aurora-Client: vscode` header. |
 | Inspect the source | Run **Open Health Canada Product Monograph** with the cursor in the Medication. The signed `/monograph.pdf` URL identifies the confirmed DIN, release, product and checksum. |
 
-For an ingredient or brand with a single verified Canadian family, the default policy prefers the lowest marketed strength of a plain, single-ingredient oral tablet. Other formulations must resolve uniquely. When several DINs represent that same RxCUI, the service checks the equivalent Canadian presentations for a verifiable regimen. The ranking is deterministic and uses no prescribing-volume data. Ambiguous prefixes need more letters. An explicit workspace preference pins both the RxCUI and the DIN.
+For an ingredient or brand with a single verified Canadian family, the default policy prefers the lowest marketed strength of a plain, single-ingredient oral tablet. Other formulations must resolve uniquely. An explicit mass restricts that policy to products of precisely that strength. An unavailable strength yields no completion. When several DINs represent that same RxCUI, the service checks the equivalent Canadian presentations for a verifiable regimen. The ranking is deterministic and uses no prescribing-volume data. Ambiguous prefixes need more letters. An explicit workspace preference pins both the RxCUI and the DIN.
 
 The shared bootstrap manifest includes ibuprofen 200 mg tablets, DIN `02439689`. The general adult dosage table for mild to moderate pain or fever is on page 6 of the December 23, 2025 document. [Canadian ibuprofen monograph, page 6](https://pdf.hres.ca/dpd_pm/00082918.PDF#page=6).
 
@@ -125,7 +122,7 @@ The shared bootstrap manifest includes ibuprofen 200 mg tablets, DIN `02439689`.
 Medication ibuprofen: dose 200 mg route PO frequency 4-6H PRN strength 200 mg
 ```
 
-The second shipped default is Aspirin Extra Strength, the 500 mg oral tablet (RxCUI `198471`, DIN `02150336`). Page 57 of the November 18, 2026 monograph gives a pain and fever regimen for adults aged 18 and over. Each dose is one or two tablets, up to eight tablets daily. The extractor uses one tablet as the editable starting dose and retains the interval, as-needed condition and limits. The migraine and cardiovascular indications have their own instructions. [Aspirin monograph, page 57](https://pdf.hres.ca/dpd_pm/00086743.PDF#page=57).
+The search `aspirin 500 mg` matches the Aspirin Extra Strength 500 mg oral tablet (RxCUI `198471`, DIN `02150336`). Page 57 of the November 18, 2026 monograph gives a pain and fever regimen for adults aged 18 and over. Each dose is one or two tablets, up to eight tablets daily. The extractor uses one tablet as the editable starting dose and retains the interval, as-needed condition and limits. The migraine and cardiovascular indications have their own instructions. [Aspirin monograph, page 57](https://pdf.hres.ca/dpd_pm/00086743.PDF#page=57).
 
 ```text
 Medication aspirin: dose 500 mg route PO frequency 4-6H PRN strength 500 mg

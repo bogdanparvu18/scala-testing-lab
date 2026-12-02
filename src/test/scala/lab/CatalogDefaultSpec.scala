@@ -27,6 +27,18 @@ object CatalogDefaultSpec extends ZIOSpecDefault:
           i.strength == template.strength && i.brandName == template.brandName && i.rxcui == "10"),
         !order.toJson.contains("equivalents"))
     },
+    test("uses the document's strength before ranking or selecting an equivalent DIN") {
+      val strong = template.copy(din = "00000003", strength = Some("0.4 g"))
+      val liquid = template.copy(din = "00000004", forms = Vector("SOLUTION"), strength = Some("400 mg/ml"))
+      val products = Vector(product("10", template), product("20", strong), product("30", liquid))
+      def forStrength(s: String) = CatalogDefault.select(query.copy(strength = ProductStrength.parse(s)), ingredient, products)
+      val selected = forStrength("400mg")
+      assertTrue(selected.item.exists(i => i.rxcui == "20" && i.din == strong.din),
+        selected.equivalents == Vector(strong), forStrength("400000 mcg") == selected,
+        forStrength("300 mg").status == "unsupported", choose(products*).item.exists(_.rxcui == "10"),
+        CatalogDefault.select(query.copy(strength = ProductStrength.parse("400 mg")), ingredient,
+          products :+ product("40", strong.copy(din = "00000005"))).status == "ambiguous")
+    },
     test("incomparable formulations or distinct ingredient families require clarification") {
       val liquid = template.copy(forms = Vector("SOLUTION"), strength = Some("10 mg/ml"))
       val cream = template.copy(forms = Vector("CREAM"), routes = Vector("TOPICAL"), strength = None)

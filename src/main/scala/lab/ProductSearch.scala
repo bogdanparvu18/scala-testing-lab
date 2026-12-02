@@ -27,7 +27,7 @@ private[lab] final case class RegimenCheckRequest(release: String, rxcui: String
       dose.forall(d => d.unit.length <= 12 && d.amount.precision <= 128 && math.abs(d.amount.scale.toLong) <= 128) &&
       frequency.forall(f => f.nonEmpty && f.length <= 120 && !f.exists(_.isControl))
 
-final case class ProductSearchQuery(release: String, query: String, limit: Int):
+final case class ProductSearchQuery(release: String, query: String, limit: Int, strength: Option[ProductStrength] = None):
   require(ProductSearchQuery.validRelease(release),"Invalid RxNorm release date")
   require(query == TextKey.normalize(query) && query.length >= 2 && query.length <= 100 &&
     !query.exists(_.isControl),"Search needs 2–100 normalized characters")
@@ -63,13 +63,18 @@ object ProductSearchQuery:
   private[lab] def forDefault(raw: String, confirm: Boolean): Either[ProductSearchFailure,(ProductSearchQuery, Option[String])] =
     Try {
       val params = parameters(raw)
-      require(params.keySet == (if confirm then Set("release", "q", "rxcui") else Set("release", "q")))
+      require((params.keySet - "strength") == (if confirm then Set("release", "q", "rxcui") else Set("release", "q")))
       require(!params("q").exists(_.isControl))
       val id = params.get("rxcui")
       require(id.forall(_.matches("[1-9][0-9]{0,19}")))
-      ProductSearchQuery(params("release"), TextKey.normalize(params("q")), 20) -> id
+      val strength = params.get("strength").map { raw =>
+        require(!raw.exists(_.isControl))
+        ProductStrength.parse(raw).filter(_.volumeMl.isEmpty)
+          .getOrElse(throw new IllegalArgumentException("Expected a positive product mass"))
+      }
+      ProductSearchQuery(params("release"), TextKey.normalize(params("q")), 20, strength) -> id
     }.toEither.left.map(_ => ProductSearchFailure(400,"INVALID_DEFAULT_QUERY",
-      "Supply release and q. A confirmation also requires the exact RxCUI returned by discovery."))
+      "Supply release and q, optionally strength as a positive mass in g, mg or mcg. Confirmation also requires the selected RxCUI."))
 
 /** Runs on loopback. Checking an order only needs its source identifiers and dosing fields. */
 object ProductSearchService:

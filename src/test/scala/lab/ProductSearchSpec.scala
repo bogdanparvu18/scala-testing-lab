@@ -81,6 +81,23 @@ object ProductSearchSpec extends ZIOSpecDefault:
             r.query == "exa" && r.release == release && r.status == "not-found"))
       }
     },
+    test("accepts an explicit mass on discovery and confirmation, and rejects invalid or duplicate strengths before lookup") {
+      ZIO.scoped {
+        val path = s"/default-product?release=$release&q=exa"
+        val invalid = Vector("strength=", "strength=0mg", "strength=-4mg", "strength=5", "strength=5mL",
+          "strength=5mg%2FmL", "strength=5e2mg", "strength=5mg&strength=5mg", "strength=5%0Amg")
+        for
+          requests <- Ref.make(Vector.empty[(Option[ProductStrength], Option[String])])
+          port <- ProductSearchService.start(0, lookup, defaultProduct = Some((q, pin) =>
+            requests.update(_ :+ (q.strength -> pin)).as(CatalogDefaultResult.noMatch(q))))
+          get <- request(port, path + "&strength=0.5+G", editor = true)
+          post <- request(port, path + "&strength=500MG&rxcui=21", "POST", editor = true)
+          bad <- ZIO.foreach(invalid)(suffix => request(port, path + "&" + suffix, editor = true))
+          seen <- requests.get
+        yield assertTrue(get.statusCode == 200, post.statusCode == 200, bad.forall(_.statusCode == 400),
+          seen == Vector(ProductStrength.parse("500mg") -> None, ProductStrength.parse("500000mcg") -> Some("21")))
+      }
+    },
     test("unknown release and database failures return JSON without internal details") {
       ZIO.scoped {
         for

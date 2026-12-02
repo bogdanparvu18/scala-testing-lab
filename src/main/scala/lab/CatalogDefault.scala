@@ -16,7 +16,9 @@ object CatalogDefaultResult:
   def ambiguous(q: ProductSearchQuery): CatalogDefaultResult =
     CatalogDefaultResult(q.release, q.query, "ambiguous", "More than one ingredient, brand or formulation matches. Enter a more specific name.")
   def unsupported(q: ProductSearchQuery): CatalogDefaultResult =
-    CatalogDefaultResult(q.release, q.query, "unsupported", "No single supported Canadian presentation could be verified for this search.")
+    val reason = if q.strength.nonEmpty then "No supported Canadian presentation matching the specified product strength could be verified."
+      else "No single supported Canadian presentation could be verified for this search."
+    CatalogDefaultResult(q.release, q.query, "unsupported", reason)
 
 object CatalogDefault:
   private val plainForms = Set("TABLET", "TABLET (IMMEDIATE-RELEASE)")
@@ -36,7 +38,9 @@ object CatalogDefault:
     // A general ingredient/brand cannot select an age-specific presentation by label.
     // An explicitly age-qualified brand can still resolve its own unique formulation.
     val applicable = matched.filter { (_, item) =>
-      ageSpecific.findFirstIn(item.brandName).isEmpty || (family.tty == "BN" && ageSpecific.findFirstIn(family.display).nonEmpty)
+      val requestedStrength = q.strength.forall(wanted => item.strength.flatMap(ProductStrength.parse).exists(_.equivalent(wanted)))
+      requestedStrength && (ageSpecific.findFirstIn(item.brandName).isEmpty ||
+        (family.tty == "BN" && ageSpecific.findFirstIn(family.display).nonEmpty))
     }
     if applicable.isEmpty then return unsupported(q)
     val plain = applicable.flatMap { (product, item) =>
@@ -44,7 +48,9 @@ object CatalogDefault:
         .flatMap(i => i.strength.flatMap(ProductStrength.parse).filter(_.volumeMl.isEmpty).map(s => (product, i) -> s.massMg))
     }
     val (choices, rationale) =
-      if plain.nonEmpty then
+      if q.strength.nonEmpty then
+        (if plain.nonEmpty then plain.map(_._1) else applicable, "Verified Canadian presentation matching the document's product strength")
+      else if plain.nonEmpty then
         val lowest = plain.map(_._2).min
         (plain.collect { case (item, mass) if mass == lowest => item },
           "Lowest verified marketed strength among plain single-ingredient oral tablets")
