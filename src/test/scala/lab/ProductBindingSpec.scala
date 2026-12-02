@@ -99,6 +99,20 @@ object ProductBindingSpec extends ZIOSpecDefault:
       assertTrue(partial.status == "needsClarification",partial.selectedProduct.isEmpty,
         missing.status == "needsClarification",missing.selectedProduct.isEmpty)
     },
+    test("visible strength is verified against the form and composition of the exact default product") {
+      val order = mention.copy(productStrength = Some("0.5 g"),
+        productBinding = Some(ProductBinding("10", release, Some("synthetic product 500 mg"))))
+      val verified = result(order)
+      val conflict = result(order.copy(productStrength = Some("250 mg")))
+      val multiple = snapshot.copy(relations = snapshot.relations :+ RxRelation("10","40","has_dose_form","RX"),
+        concepts = snapshot.concepts :+ RxConcept("40", "DF", "Oral Capsule"))
+      val ambiguous = result(order, multiple)
+      val absent = result(order, snapshot.copy(relations = snapshot.relations.filterNot(_.rela == "has_dose_form")))
+      val combination = result(order, snapshot.copy(relations = snapshot.relations :+ RxRelation("10","21","consists_of","RX")))
+      assertTrue(verified.status == "resolved", verified.productEvidence.exists(_.doseForm.rxcui == "30"),
+        conflict.status == "productNotFound", ambiguous.status == "needsClarification",
+        absent.status == "needsClarification", combination.selectedProduct.isEmpty)
+    },
     test("administered amount changes do not alter the selected product") {
       val r = result(mention.copy(dose=Dose(BigDecimal(20),"mg")))
       assertTrue(r.selectedProduct.exists(_.rxcui == "10"),r.mention.dose.amount == 20)

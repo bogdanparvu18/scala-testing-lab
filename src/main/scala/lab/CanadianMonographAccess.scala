@@ -41,8 +41,20 @@ private[lab] final case class MonographResult(status: String, pdfPath: Option[St
 final class CanadianMonographAccess(
     val candidates: (String,String) => Task[CanadianProductCandidates],
     download: (Int,String) => Task[Option[CachedMonograph]],
-    cached: (Int,String) => Task[Option[CachedMonograph]]):
+    cached: (Int,String) => Task[Option[CachedMonograph]],
+    knownUnavailable: (Int,String) => Task[Boolean] = (_,_) => ZIO.succeed(false)):
   private[lab] val orderValidation = new MonographOrderValidation(candidates, cached)
+  def defaultProduct(discover: ProductSearchQuery => Task[CatalogDefaultResult])
+      (query: ProductSearchQuery, confirmed: Option[String]): Task[CatalogDefaultResult] =
+    discover(query).flatMap(result => CatalogDefault.withRegimen(result, confirmed) { (rxcui, product, fetch) =>
+      val obtain = if fetch then download else cached
+      obtain(product.drugCode, product.din).flatMap {
+        case None if !fetch => knownUnavailable(product.drugCode, product.din).map(known => Option.when(known)(false))
+        case None => ZIO.none
+        case Some(pdf) => ZIO.attemptBlocking(orderValidation.inspect(pdf, product, rxcui)._2.size == 1)
+          .orElseSucceed(false).map(Some(_))
+      }.orElseSucceed(None)
+    })
   private val previewKey = new SecretKeySpec(new SecureRandom().generateSeed(32),"HmacSHA256")
   private def signature(release: String, rx: String, din: String, hash: String): Array[Byte] =
     val mac = Mac.getInstance("HmacSHA256")
@@ -59,24 +71,24 @@ final class CanadianMonographAccess(
   private def selectedDocument(release: String, rxcui: String, din: String,
       cacheOnly: Boolean): Task[Option[(CanadianProduct, CachedMonograph)]] =
     candidates(release,rxcui).flatMap { response =>
-      response.items.find(_.din == din) match
-        case None => ZIO.fail(ProductSearchFailure(409,"DIN_NOT_ELIGIBLE","This DIN is not a candidate for the selected RxNorm product. Select it again."))
-        case Some(product) =>
+      response.items.filter(_.din == din) match
+        case Vector(product) if response.release == release && response.rxcui == rxcui =>
           val obtain = if cacheOnly then cached else download
           obtain(product.drugCode,product.din).map(_.map(pdf => product -> pdf)).mapError(_ =>
             ProductSearchFailure(502,"MONOGRAPH_UNAVAILABLE","The official monograph could not be retrieved or verified. Please retry."))
+        case _ => ZIO.fail(ProductSearchFailure(409,"DIN_NOT_ELIGIBLE","This DIN is not a candidate for the selected RxNorm product. Select it again."))
     }
 
   def document(release: String, rxcui: String, din: String, cacheOnly: Boolean): Task[Option[CachedMonograph]] =
     selectedDocument(release, rxcui, din, cacheOnly).map(_.map(_._2))
 
-  def confirm(release: String, rxcui: String, din: String): Task[MonographResult] =
-    selectedDocument(release,rxcui,din,cacheOnly = false).flatMap {
+  def confirm(release: String, rxcui: String, din: String, cacheOnly: Boolean = false): Task[MonographResult] =
+    selectedDocument(release,rxcui,din,cacheOnly).flatMap {
       case None => ZIO.succeed(MonographResult("unavailable"))
       case Some((product, pdf)) =>
         val token = HexFormat.of().formatHex(signature(release,rxcui,din,pdf.sha256))
         val localPath=s"/monograph.pdf?release=$release&rxcui=$rxcui&din=$din&sha256=${pdf.sha256}&token=$token"
-        ZIO.attemptBlocking(MonographRegimen.inspect(pdf.path, product))
+        ZIO.attemptBlocking(orderValidation.inspect(pdf, product, rxcui))
           .orElse(ZIO.attemptBlocking(MonographDosage.page(pdf.path)).orElseSucceed(None)
             .map(page => page -> Vector.empty[RegimenSuggestion]))
           .map { (page, suggestions) =>

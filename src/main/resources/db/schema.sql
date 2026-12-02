@@ -64,6 +64,16 @@ CREATE INDEX IF NOT EXISTS rxnrel_outgoing
   WHERE sab='RXNORM' AND suppress IN ('','N')
     AND stype1='CUI' AND stype2='CUI' AND rela<>'';
 
+-- Discover complete brand and ingredient families from incoming composition edges.
+CREATE INDEX IF NOT EXISTS rxnrel_incoming_product
+  ON rxnorm_lab.rxnrel(release,rxcui1,rela,rxcui2)
+  WHERE sab='RXNORM' AND suppress IN ('','N') AND stype1='CUI' AND stype2='CUI'
+    AND rela IN ('has_ingredient','consists_of');
+
+CREATE INDEX IF NOT EXISTS lexical_ingredient_names
+  ON rxnorm_lab.lexical_name(release,rxcui)
+  WHERE (sab='RXNORM' AND tty IN ('IN','SY')) OR (sab='MTHSPL' AND tty='SU');
+
 CREATE TABLE IF NOT EXISTS rxnorm_lab.binding (
   run_id text PRIMARY KEY,
   release text NOT NULL REFERENCES rxnorm_lab.release(release),

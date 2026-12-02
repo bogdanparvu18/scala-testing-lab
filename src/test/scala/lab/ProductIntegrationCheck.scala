@@ -25,12 +25,12 @@ object ProductIntegrationCheck extends ZIOAppDefault:
     row(16,0->target,2->"CUI",4->source,6->"CUI",7->rela,8->rui,10->"RXNORM")
   private def attribute(cui: String,aui: String,value: String,atui: String,sab: String = "RXNORM",suppress: String = "N"): String =
     row(13,0->cui,3->aui,4->"AUI",6->atui,8->"RXN_STRENGTH",9->sab,10->value,11->suppress)
-  private def fixture: Task[Path] = ZIO.attemptBlocking {
+  private[lab] def fixture(brandName: String = "TestBrand"): Task[Path] = ZIO.attemptBlocking {
     val dir=Files.createTempDirectory("synthetic-product-integration-")
     Files.writeString(dir.resolve("RXNCONSO.RRF"),
       name("161","1","IN","acetaminophen")+name("161","2","SY","paracetamol","TEST_SOURCE")+
       name("10","3","SCD","synthetic product")+name("20","4","SCDC","synthetic component")+
-      name("30","5","DF","Oral Tablet")+name("40","6","BN","TestBrand")+name("41","7","SBD","synthetic branded product"))
+      name("30","5","DF","Oral Tablet")+name("40","6","BN",brandName)+name("41","7","SBD","synthetic branded product"))
     Files.writeString(dir.resolve("RXNREL.RRF"),relation("10","20","consists_of","R1")+
       relation("20","161","has_ingredient","R2")+relation("10","30","has_dose_form","R3")+
       relation("41","10","tradename_of","R4")+relation("41","40","has_ingredient","R5")+relation("41","30","has_dose_form","R6"))
@@ -40,7 +40,7 @@ object ProductIntegrationCheck extends ZIOAppDefault:
       attribute("20","1","777 MG","AT4"))
     dir
   }
-  private def cleanup(dir: Path): UIO[Unit] = ZIO.attemptBlocking {
+  private[lab] def cleanup(dir: Path): UIO[Unit] = ZIO.attemptBlocking {
     val stream=Files.walk(dir)
     try stream.iterator.asScala.toVector.reverse.foreach(Files.deleteIfExists(_)) finally stream.close()
   }.orDie.unit
@@ -113,8 +113,8 @@ object ProductIntegrationCheck extends ZIOAppDefault:
       args <- getArgs
       readOnlyFixture = args.contains("--read-only-fixture")
       _ <- if readOnlyFixture then readFixtureDriver else ZIO.unit
-      dir <- ZIO.acquireRelease(fixture)(cleanup)
-      brokenDir <- ZIO.acquireRelease(fixture)(cleanup)
+      dir <- ZIO.acquireRelease(fixture())(cleanup)
+      brokenDir <- ZIO.acquireRelease(fixture())(cleanup)
       config <- PGConfig.fromEnvironment
       store <- PostgresStore.open(config)
       base <- ZIO.attemptBlocking(Rrf.prepare(dir,release))

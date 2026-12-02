@@ -31,12 +31,27 @@ private[lab] object MonographRegimen:
   private val footer = """(?i)^.*\bpage\s+\d+\s+of\s+\d+\s*$""".r
   private val structuralHeading = """(?i)^(?:4\.2\s+)?recommended dose and dosage adjustment\s*:?$""".r
   private val plainFormWords = Set("tablet", "caplet", "capsule", "liquid gel capsule", "sachet")
+  private val formList = """([a-z /]{1,66})"""
+  private val initialDose = (
+    s"(?i)^Take ([1-9][0-9]?) every ([1-9][0-9]?) $dash ([1-9][0-9]?) hours\\. " +
+    s"If pain or fever does not respond to ([1-9][0-9]?) $formList, take ([1-9][0-9]?) $formList at next dose\\. " +
+    s"Do not take more than ([1-9][0-9]?) $formList per day\\.$$"
+  ).r
   private val forms = Map(
     "TABLET" -> Set("tablet", "caplet"), "TABLET (IMMEDIATE-RELEASE)" -> Set("tablet", "caplet"),
     "CAPSULE" -> Set("capsule"), "CAPSULE (IMMEDIATE-RELEASE)" -> Set("capsule")
   )
 
   def inspect(path: Path, product: CanadianProduct): (Option[Int], Vector[RegimenSuggestion]) =
+    val professional = inspectProfessional(path, product)
+    if professional._2.nonEmpty then professional
+    else
+      val suggestion = MonographTablet.from(product).flatMap { tablet =>
+        ProfessionalTabletDosage.inspect(path, tablet).orElse(CanadianPatientLeaflet.inspect(path, tablet))
+      }
+      (suggestion.map(_.page).orElse(professional._1), suggestion.toVector)
+
+  private def inspectProfessional(path: Path, product: CanadianProduct): (Option[Int], Vector[RegimenSuggestion]) =
     val matchProduct = for
       case Vector(ingredient(name, amount, u)) <- Option(product.ingredients)
       strength <- ProductStrength.parse(s"$amount $u")
@@ -105,9 +120,11 @@ private[lab] object MonographRegimen:
               case Some(line) => presentation.matches(line) || nextGroup.matches(line)
               case None => following.forall(nextGroup.matches)
             val parsed = Option.when(finished && labels.exists(accepted) && labels.forall(plainFormWords) && body.length <= 650)(body)
-              .flatMap(readInstruction(_, strength, limits)).map { (dose, frequency, rule) =>
-                RegimenSuggestion(dose, frequency, page, context, s"$label: $body", rule)
-              }
+              .flatMap { text =>
+                val standard = readInstruction(text, strength, limits).map((d, f, r) => (d, f, r, context))
+                standard.orElse(readInitialDose(text, strength, labels.toSet).map((d, f, r) =>
+                  (d, f, r, s"$context · Initial dose for pain or fever before response is known")))
+              }.map { (dose, frequency, rule, scope) => RegimenSuggestion(dose, frequency, page, scope, s"$label: $body", rule) }
             matches += parsed
         case line if nextGroup.matches(line) => inGroup = false
         case _ => return None
@@ -137,6 +154,22 @@ private[lab] object MonographRegimen:
       draftFrequency = if prn.isEmpty then frequency else (if frequency == "QD" then "q24h" else frequency) + " PRN"
       if rule.violations(Some(Dose(BigDecimal(amount), u)), Some(draftFrequency)).isEmpty
     yield (s"$amount $u", draftFrequency, rule)
+
+  private def readInitialDose(text: String, strength: ProductStrength, labelForms: Set[String]): Option[(String, String, RegimenRule)] =
+    def formKey(form: String): String = form.trim.stripSuffix("s").stripSuffix(" capsule")
+    def sameForms(list: String): Boolean =
+      list.toLowerCase(Locale.ROOT).split("""\s*/\s*|\s+or\s+""").map(formKey).toSet == labelForms.map(formKey)
+    text match
+      case initialDose(first, start, end, same, forms, higher, higherForms, cap, capForms)
+          if first == same && higher.toInt > first.toInt && cap.toInt >= higher.toInt &&
+             start.toInt < end.toInt && end.toInt <= 24 && Vector(forms, higherForms, capForms).forall(sameForms) =>
+        val initial = strength.massMg * first.toInt
+        val hz = s"q$start-${end}h"
+        val rule = RegimenRule(1, initial, initial, start.toInt, end.toInt, false,
+          Some(initial), Some(strength.massMg * cap.toInt), Some(Vector(initial)))
+        Option.when(rule.violations(Some(Dose(initial, "mg")), Some(hz)).isEmpty)(
+          (s"${initial.bigDecimal.stripTrailingZeros.toPlainString} mg", hz, rule))
+      case _ => None
 
   private def ceilings(text: String, clause: Regex): Option[(Option[BigDecimal], Option[BigDecimal])] =
     if text == "." then return Some((None, None))

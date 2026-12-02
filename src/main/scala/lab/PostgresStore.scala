@@ -227,13 +227,16 @@ final class PostgresStore private (config: PGConfig) extends TerminologyReposito
 
   def snapshot(release: String, terms: Vector[String]): Task[RxSnapshot] = readSnapshot(release,terms,false)
 
+  private def requireReady(c: Connection, release: String): Unit =
+    val ready = query(c,"SELECT scope FROM rxnorm_lab.release WHERE release=? AND state='ready'",strings(release))(_.getString(1))
+    if ready != Vector(Rrf.scope) then
+      throw ProductSearchFailure(404,"RXNORM_RELEASE_UNAVAILABLE","The requested RxNorm release is not imported and ready.")
+
   /** Read-only prefix search over the same immutable release used by resolution.
     * Input is already normalized/validated; wildcard characters remain literal.
     */
   def searchProducts(request: ProductSearchQuery): Task[ProductSearchResponse] = use { c => transaction(c,true) {
-    val ready = query(c,"SELECT scope FROM rxnorm_lab.release WHERE release=? AND state='ready'",strings(request.release))(_.getString(1))
-    if ready != Vector(Rrf.scope) then
-      throw ProductSearchFailure(404,"RXNORM_RELEASE_UNAVAILABLE","The requested RxNorm release is not imported and ready.")
+    requireReady(c, request.release)
     val rows = query(c,"""SELECT DISTINCT p.rxcui,p.display,p.tty FROM rxnorm_lab.lexical_name l
       JOIN rxnorm_lab.rx_concept p ON p.release=l.release AND p.rxcui=l.rxcui
       WHERE l.release=? AND left(l.normalized,128) LIKE ? ESCAPE E'\\' AND p.tty IN ('SCD','SBD')
@@ -250,22 +253,33 @@ final class PostgresStore private (config: PGConfig) extends TerminologyReposito
     * formulation against a consistent read of the current Canadian catalog.
     */
   def canadianProducts(release: String, rxcui: String): Task[CanadianProductCandidates] =
-    readSnapshot(release, Vector.empty, true, Vector(rxcui)).flatMap { snapshot =>
-      snapshot.concepts.find(c => c.rxcui == rxcui && Set("SCD","SBD")(c.tty)) match
-        case None => ZIO.fail(ProductSearchFailure(404, "RXNORM_PRODUCT_UNKNOWN", "No active clinical product with this RxCUI in the selected release."))
-        case Some(product) =>
-          use { c => transaction(c, true) {
-            if query(c, "SELECT to_regclass('health_canada_dpd.snapshot') IS NOT NULL", strings())(_.getBoolean(1)) != Vector(true) ||
-                query(c, "SELECT singleton FROM health_canada_dpd.snapshot", strings())(_.getBoolean(1)) != Vector(true) then
-              throw ProductSearchFailure(503, "DPD_UNAVAILABLE", "Run setup to import the Canadian product catalog.")
-            val items = CanadianProducts.profile(product, snapshot).toVector.flatMap(profile => canadianCandidates(c, release, profile))
-            CanadianProductCandidates(release, rxcui, product.display, items)
-          }}
-    }
+    use { c => transaction(c,true) {
+      val snapshot = loadSnapshot(c, release, Vector.empty, true, Vector(rxcui))
+      val product = snapshot.concepts.find(p => p.rxcui == rxcui && Set("SCD","SBD")(p.tty)).getOrElse {
+        throw ProductSearchFailure(404, "RXNORM_PRODUCT_UNKNOWN", "No active clinical product with this RxCUI in the selected release.")
+      }
+      requireDpd(c)
+      val items = CanadianProducts.profile(product, snapshot).toVector.flatMap { profile =>
+        canadianRows(c, release, profile.components.map(_.ingredient)).matching(profile)
+      }
+      CanadianProductCandidates(release, rxcui, product.display, items)
+    }}
 
-  private def canadianCandidates(c: Connection, release: String, profile: CanadianProducts.Profile): Vector[CanadianProduct] =
+  private def requireDpd(c: Connection): Unit =
+    if query(c, "SELECT to_regclass('health_canada_dpd.snapshot') IS NOT NULL")(_.getBoolean(1)) != Vector(true) ||
+        query(c, "SELECT singleton FROM health_canada_dpd.snapshot")(_.getBoolean(1)) != Vector(true) then
+      throw ProductSearchFailure(503, "DPD_UNAVAILABLE", "Run setup to import the Canadian product catalog.")
+
+  // A family's strengths commonly share an ingredient. Fetch its DPD source rows once.
+  private case class CanadianRows(names: Map[String, Set[String]],
+      rows: Map[CanadianProducts.Presentation, Vector[CanadianProducts.Ingredient]]):
+    def matching(profile: CanadianProducts.Profile): Vector[CanadianProduct] =
+      rows.toVector.flatMap { (presentation, composition) =>
+        CanadianProducts.candidate(profile, names, presentation, composition)
+      }.sortBy(item => (item.brandName, item.din))
+
+  private def canadianRows(c: Connection, release: String, ingredients: Vector[RxConcept]): CanadianRows =
     import CanadianProducts.{Ingredient, Presentation}
-    val ingredients = profile.components.map(_.ingredient)
     val synonyms = array(c, ingredients.map(_.rxcui)) { ids =>
       query(c, """SELECT DISTINCT rxcui, normalized FROM rxnorm_lab.lexical_name WHERE release=? AND rxcui=ANY(?)
         AND ((sab='RXNORM' AND tty IN ('IN','SY')) OR (sab='MTHSPL' AND tty='SU'))""",
@@ -288,9 +302,75 @@ final class PostgresStore private (config: PGConfig) extends TerminologyReposito
               r.getString(11), r.getString(12), r.getString(13))
         }
     }
-    rows.groupMap(_._1)(_._2).toVector.flatMap { (presentation, composition) =>
-      CanadianProducts.candidate(profile, names, presentation, composition)
-    }.sortBy(item => (item.brandName, item.din))
+    CanadianRows(names, rows.groupMap(_._1)(_._2))
+
+  /** Discover Canadian formulations for an ingredient or brand in one consistent read.
+    * A broad or oversized family never yields a default from a truncated candidate list.
+    */
+  def catalogDefault(request: ProductSearchQuery): Task[CatalogDefaultResult] = use { c => transaction(c,true) {
+    requireReady(c, request.release)
+    val maxFamilies = 12
+    val lexical = query(c,"""SELECT p.rxcui,p.tty,p.display,bool_or(l.normalized=?) AS exact
+      FROM rxnorm_lab.lexical_name l JOIN rxnorm_lab.rx_concept p ON p.release=l.release AND p.rxcui=l.rxcui
+      WHERE l.release=? AND left(l.normalized,128) LIKE ? ESCAPE E'\\'
+        AND p.tty IN ('IN','BN') AND l.sab='RXNORM' AND l.tty IN ('IN','BN','SY')
+      GROUP BY p.rxcui,p.tty,p.display ORDER BY exact DESC,p.rxcui LIMIT ?""", ps => {
+      ps.setString(1,request.query); ps.setString(2,request.release); ps.setString(3,ProductSearchQuery.literalPrefix(request.query))
+      ps.setInt(4,maxFamilies+1); ps.setQueryTimeout(3)
+    })(r => (RxConcept(r.getString(1), r.getString(2), r.getString(3)), r.getBoolean(4)))
+    val exact = lexical.collect { case (family,true) => family }
+    val families = if exact.nonEmpty then exact else lexical.map(_._1)
+    if families.isEmpty then CatalogDefaultResult.noMatch(request)
+    else if families.size > maxFamilies then CatalogDefaultResult.ambiguous(request)
+    else
+      requireDpd(c)
+      val rows = mutable.Map.empty[RxConcept,CanadianRows]
+      val exactBrand = exact match
+        case Vector(brand) if brand.tty == "BN" => Some(brand)
+        case _ => None
+      val brandIngredients = mutable.Set.empty[Option[RxConcept]]
+      def rank(family: RxConcept): Option[CatalogDefaultResult] =
+        val ids = familyProducts(c, request.release, family)
+        if ids.size > 1000 then Some(CatalogDefaultResult.ambiguous(request))
+        else
+          val products = ids.grouped(100).flatMap { chunk =>
+            val snapshot = loadSnapshot(c, request.release, Vector.empty, true, chunk)
+            val indexed = snapshot.concepts.map(p => p.rxcui -> p).toMap
+            chunk.flatMap { id =>
+              val product = indexed(id)
+              val single = CanadianProducts.profile(product,snapshot).filter(_.components.size == 1)
+              if exactBrand.contains(family) then brandIngredients += single.map(_.components.head.ingredient)
+              single.filter(p => family.tty != "IN" || p.components.head.ingredient.rxcui == family.rxcui).flatMap { profile =>
+                val ingredient = profile.components.head.ingredient
+                val matching = rows.getOrElseUpdate(ingredient, canadianRows(c, request.release, Vector(ingredient))).matching(profile)
+                Option.when(matching.nonEmpty)(CanadianProductCandidates(request.release, id, product.display, matching))
+              }
+            }
+          }.toVector
+          Option.when(products.nonEmpty)(CatalogDefault.select(request, family, products))
+      families.iterator.flatMap(rank).take(2).toVector match
+        case Vector(result) => result
+        case Vector() =>
+          // An exact non-marketed brand can also be a prefix of its own ingredient (e.g. Ibu).
+          // Only offer the generic when every RxNorm formulation proves the same ingredient.
+          brandIngredients.toVector match
+            case Vector(Some(ingredient)) if TextKey.normalize(ingredient.display).startsWith(request.query) =>
+              rank(ingredient).map(r => r.copy(reason = s"No verified Canadian match for ${exactBrand.get.display}. " + r.reason))
+                .getOrElse(CatalogDefaultResult.unsupported(request))
+            case _ => CatalogDefaultResult.unsupported(request)
+        case _ => CatalogDefaultResult.ambiguous(request)
+  }}
+
+  private def familyProducts(c: Connection, release: String, family: RxConcept): Vector[String] =
+    val (join, id, tty) = if family.tty == "BN" then ("", "r.rxcui2", "SBD") else
+      (s"""JOIN rxnorm_lab.rxnrel a ON a.release=r.release AND a.rxcui1=r.rxcui2
+        AND ${activeRelation("a")} AND a.rela='consists_of'""", "a.rxcui2", "SCD")
+    query(c,s"""SELECT DISTINCT p.rxcui FROM rxnorm_lab.rxnrel r $join
+      JOIN rxnorm_lab.rx_concept p ON p.release=r.release AND p.rxcui=$id AND p.tty=?
+      WHERE r.release=? AND r.rxcui1=? AND $eligible AND r.rela='has_ingredient'
+      ORDER BY p.rxcui LIMIT 1001""", ps => {
+      strings(tty, release, family.rxcui)(ps); ps.setQueryTimeout(3)
+    })(_.getString(1))
 
   def snapshotForResolution(ast: AstRequest): Task[RxSnapshot] =
     val productRequested = ast.mentions.exists(m => m.productStrength.nonEmpty || m.doseForm.nonEmpty)
@@ -300,6 +380,11 @@ final class PostgresStore private (config: PGConfig) extends TerminologyReposito
 
   private def readSnapshot(release: String, terms: Vector[String], productRequested: Boolean,
       explicitIds: Vector[String] = Vector.empty): Task[RxSnapshot] = use { c => transaction(c,true) {
+    loadSnapshot(c, release, terms, productRequested, explicitIds)
+  }}
+
+  private def loadSnapshot(c: Connection, release: String, terms: Vector[String], productRequested: Boolean,
+      explicitIds: Vector[String]): RxSnapshot =
     val normalized = terms.map(Rrf.normalize).filter(_.nonEmpty).distinct.sorted
     require((normalized.nonEmpty || explicitIds.nonEmpty) && normalized.size + explicitIds.distinct.size <= 100,
       "Resolve expects 1–100 distinct terminology terms/product identifiers")
@@ -334,7 +419,7 @@ final class PostgresStore private (config: PGConfig) extends TerminologyReposito
       }
     }
     val edges = mutable.HashSet.empty[RxRelation]
-    if productRequested then
+    if productRequested && normalized.nonEmpty then
       val ingredientIds = concepts.values.filter(_.tty == "IN").map(_.rxcui).toVector.sorted
       val brandIds = concepts.values.filter(_.tty == "BN").map(_.rxcui).toVector.sorted
       val directIds = concepts.values.filter(x => Set("SCD","SBD")(x.tty)).map(_.rxcui).toVector.sorted
@@ -388,7 +473,6 @@ final class PostgresStore private (config: PGConfig) extends TerminologyReposito
     }
     RxSnapshot(release,Rrf.scope,hashes,concepts.values.toVector.sortBy(_.rxcui),names,
       edges.toVector.sortBy(r => (r.source,r.target,r.rela,r.rui)),attributes)
-  }}
 
   def saveBinding(runId: String, inputJson: String, outputJson: String, release: String): Task[Unit] = use { c => transaction(c) {
     require(runId.trim.nonEmpty,"Binding runId is required")

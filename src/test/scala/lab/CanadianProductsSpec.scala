@@ -1,6 +1,7 @@
 package lab
 
 import lab.CanadianProducts.*
+import zio.json.*
 import zio.test.*
 
 object CanadianProductsSpec extends ZIOSpecDefault:
@@ -23,7 +24,7 @@ object CanadianProductsSpec extends ZIOSpecDefault:
     test("requires matching component, amount, route, dose form and whole brand tokens") {
       val signature = profile(branded, snapshot).get
       def check(p: Presentation, i: Ingredient) = candidate(signature, aliases, p, Vector(i))
-      assertTrue(check(canadian, drug).exists(_.din == "00001234"),
+      assertTrue(check(canadian, drug).exists(p => p.din == "00001234" && p.strength.contains("500 mg")),
         check(canadian.copy(brandName = "TESTBRANDX"), drug).isEmpty,
         check(canadian.copy(forms = Vector("TABLET (CHEWABLE)")), drug).isEmpty,
         check(canadian.copy(routes = Vector("BUCCAL")), drug).isEmpty,
@@ -39,8 +40,23 @@ object CanadianProductsSpec extends ZIOSpecDefault:
       assertTrue(candidate(signature, aliases, other, Vector(drug)).isDefined,
         candidate(signature, aliases, other, Vector(drug, drug.copy(name = "OTHER"))).isEmpty)
     },
+    test("publishes the canonical RxNorm ingredient alongside the original Canadian strength-labelled name") {
+      val item = candidate(profile(branded, snapshot).get, aliases, canadian, Vector(drug)).get
+      val oldResponse = """{"release":"2099-01-01","rxcui":"11","rxnormDisplay":"TestBrand","items":[{"din":"00001234","drugCode":1234,"brandName":"TESTBRAND EXTRA STRENGTH","ingredients":["EXAMPLE CANADIAN NAME 500 MG"],"forms":["TABLET"],"routes":["ORAL"],"strength":"500 mg"}]}"""
+      val legacy = oldResponse.fromJson[CanadianProductCandidates].map(_.items)
+      assertTrue(item.ingredientNames == Vector("Example"),
+        item.ingredients == Vector("EXAMPLE CANADIAN NAME 500 MG"),
+        item.toJson.fromJson[CanadianProduct] == Right(item),
+        legacy == Right(Vector(item.copy(ingredientNames = Vector.empty))))
+    },
+    test("the exposed strength preserves the Canadian liquid concentration and its denominator") {
+      val liquid = snapshot.copy(attributes = Vector(RxAttribute("21", "1", "RXN_STRENGTH", "32 MG/ML", "A1")))
+      val row = drug.copy(amount = "160", denominator = "5", denominatorUnit = "ML")
+      val signature = profile(generic, liquid).get
+      assertTrue(candidate(signature, aliases, canadian, Vector(row)).flatMap(_.strength).contains("160 mg/5 ml"))
+    },
     test("combination requires a one-to-one match for every component and strength") {
-      val second = RxConcept("22", "IN", "Second")
+      val second = RxConcept("22", "IN", "Additional ingredient")
       val combined = snapshot.copy(
         concepts = snapshot.concepts ++ Vector(second, RxConcept("23", "SCDC", "Second 10 MG")),
         relations = snapshot.relations ++ Vector(edge("10", "23", "consists_of"), edge("23", "22", "has_ingredient")),
@@ -49,7 +65,10 @@ object CanadianProductsSpec extends ZIOSpecDefault:
       val ingredientNames = aliases.updated("22", Set("second"))
       val extra = drug.copy(name = "SECOND", amount = "10")
       def matched(rows: Ingredient*) = candidate(signature, ingredientNames, canadian, rows.toVector)
-      assertTrue(matched(extra, drug).isDefined, matched(drug).isEmpty, matched(drug, extra.copy(amount = "100")).isEmpty,
+      val canonical = Vector("Additional ingredient", "Example")
+      assertTrue(matched(extra, drug).exists(p => p.strength.isEmpty && p.ingredientNames == canonical),
+        matched(drug, extra).exists(_.ingredientNames == canonical),
+        matched(drug).isEmpty, matched(drug, extra.copy(amount = "100")).isEmpty,
         matched(drug, drug).isEmpty, matched(drug, extra.copy(name = "UNRELATED")).isEmpty)
     },
     test("missing brand, conflicting strength evidence, salt and unmapped release mechanisms stay unresolved") {

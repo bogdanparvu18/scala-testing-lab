@@ -3,7 +3,8 @@ package lab
 import zio.json.*
 
 final case class CanadianProduct(
-  din: String, drugCode: Int, brandName: String, ingredients: Vector[String], forms: Vector[String], routes: Vector[String]
+  din: String, drugCode: Int, brandName: String, ingredients: Vector[String], forms: Vector[String], routes: Vector[String],
+  strength: Option[String] = None, ingredientNames: Vector[String] = Vector.empty
 ) derives JsonCodec
 
 final case class CanadianProductCandidates(
@@ -101,6 +102,11 @@ private[lab] object CanadianProducts:
     Option.when(presentation.routes == Vector(profile.route) && presentation.forms.nonEmpty && presentation.forms.forall(profile.forms) &&
       brandMatches && rows.size == profile.components.size && matchedComponents.forall(_.nonEmpty) &&
       matchedComponents.flatten.distinct.size == rows.size) {
+      // A single DSL strength can only represent a single matched ingredient.
+      val strength = rows match
+        case Vector(row) => Some(row.amountText.toLowerCase(java.util.Locale.ROOT).replace(" / ", "/"))
+        case _ => None
       CanadianProduct(presentation.din, presentation.drugCode, presentation.brandName,
-        rows.map(r => s"${r.name} ${r.amountText}").sorted, presentation.forms, presentation.routes)
+        rows.map(r => s"${r.name} ${r.amountText}").sorted, presentation.forms, presentation.routes, strength,
+        profile.components.map(_.ingredient.display).sorted)
     }

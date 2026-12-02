@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS health_canada_dpd.ingredient (
 );
 CREATE INDEX IF NOT EXISTS dpd_ingredient_product ON health_canada_dpd.ingredient(drug_code);
 
+CREATE INDEX IF NOT EXISTS dpd_ingredient_name
+  ON health_canada_dpd.ingredient((lower(trim(ingredient))));
+
 CREATE TABLE IF NOT EXISTS health_canada_dpd.form (
   drug_code integer NOT NULL REFERENCES health_canada_dpd.product(drug_code),
   form_code text NOT NULL, form text NOT NULL CHECK (form <> ''), form_f text NOT NULL

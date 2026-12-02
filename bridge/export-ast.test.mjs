@@ -228,3 +228,57 @@ test('pins the confirmed DIN and PDF revision from the saved declaration across 
   assert.equal(edited.mentions[0].frequency, 'Q6H PRN');
   await assert.rejects(project(text.replace('MyLocalAlias 10 2026-', 'MyLocalAlias 11 2026-'), '2026-10-05'), /monograph|RxCUI/i);
 });
+
+test('exports a compact default, its editable fields and its exact Canadian monograph', async () => {
+  const release = '2026-10-05';
+  const hash = 'bf'.repeat(32);
+  const display = 'Example 500 MG Oral Tablet';
+  const product = `// @rxnorm Morning 900001 ${release} 00000001 "${display}"`;
+  const monograph = `// @monograph Morning 900001 ${release} 00000001 ${hash}`;
+  const declaration = 'Medication Morning: dose 500 mg route PO frequency 4-6H PRN strength 500 mg';
+  const text = [
+    'Patient DemoPatient: age 30, condition DemoCondition', product, monograph, declaration,
+    'Plan DemoPlan: prescribe Morning for DemoPatient', 'show DemoPlan', ''
+  ].join('\n');
+  const { schemaVersion, mentions: [mention] } = await project(text, release);
+  assert.equal(schemaVersion, '3');
+  assert.deepEqual(mention.productBinding, { rxcui: '900001', release, display });
+  assert.deepEqual(mention.monographSource, { din: '00000001', sha256: hash });
+  assert.deepEqual(mention.dose, { amount: 500, unit: 'mg' });
+  assert.equal(mention.route, 'PO');
+  assert.equal(mention.frequency, 'Q4-6H PRN');
+  assert.equal(mention.productStrength, '500 mg');
+  assert.equal('doseForm' in mention, false);
+  assert.equal(mention.source.text, declaration);
+  assert.equal(text.slice(mention.source.start.offset, mention.source.end.offset), declaration);
+  const differentDIN = monograph.replace('00000001', '00000002');
+  await assert.rejects(project(text.replace(monograph, differentDIN), release), /monograph|DIN/i);
+});
+
+test('preserves each ingredient-named order, its updated Plan and its own product and monograph', async () => {
+  const release = '2026-10-05';
+  const products = [
+    { name: 'acetaminophen', rxcui: '209459', display: 'acetaminophen 500 MG Oral Tablet [Tylenol]',
+      din: '00559407', hash: 'b871304165f3b47e6ac51df47044be2cfe8a68c6d968ff32010a759bb1dc72aa', plan: 'FirstPlan' },
+    { name: 'aspirin', rxcui: '198471', display: 'aspirin 500 MG Oral Tablet',
+      din: '02150336', hash: '005f3995192a65f39e9983a0d866427bd57416f3282c70227d5a29ec53318214', plan: 'SecondPlan' }
+  ];
+  const lines = ['Patient DemoPatient: age 30, condition DemoCondition'];
+  for (const { name, rxcui, display, din, hash, plan } of products) {
+    lines.push(`// @rxnorm ${name} ${rxcui} ${release} ${din} "${display}"`,
+      `// @monograph ${name} ${rxcui} ${release} ${din} ${hash}`,
+      `Medication ${name}: dose 500 mg route PO frequency 4-6H PRN strength 500 mg`,
+      `Plan ${plan}: prescribe ${name} for DemoPatient`, `show ${plan}`);
+  }
+  const text = lines.join('\n');
+  const { mentions } = await project(text, release);
+  assert.equal(mentions.length, products.length);
+  for (const { name, rxcui, display, din, hash, plan } of products) {
+    const mention = mentions.find(item => item.orderId === plan);
+    assert.equal(mention?.originalText, name);
+    assert.deepEqual(mention.productBinding, { rxcui, release, display });
+    assert.deepEqual(mention.monographSource, { din, sha256: hash });
+  }
+  await assert.rejects(project(text.replace('prescribe acetaminophen', 'prescribe Dimineata'), release),
+    /reference|Dimineata/i);
+});
