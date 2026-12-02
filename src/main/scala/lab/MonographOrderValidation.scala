@@ -23,7 +23,7 @@ final class MonographOrderValidation(
   private[lab] def inspect(pdf: CachedMonograph, product: CanadianProduct, rxcui: String): (Option[Int], Vector[RegimenSuggestion]) =
     val key = (rxcui, product, pdf.sha256)
     passages.synchronized(passages.get(key)).getOrElse {
-      val parsed = MonographRegimen.inspect(pdf.path, product, rxcui)
+      val parsed = MonographRegimen.inspect(pdf.path, product)
       passages.synchronized {
         if passages.size >= 64 then passages.remove(passages.head._1)
         passages.update(key, parsed)

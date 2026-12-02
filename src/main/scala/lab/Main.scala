@@ -54,8 +54,10 @@ object Main extends ZIOAppDefault:
           }
           store <- PostgresStore.open
           cache = new MonographCache()
-          monographs = new CanadianMonographAccess(store.canadianProducts,(code,din) => cache.resolve(code,din),cache.cached)
-          boundPort <- ProductSearchService.start(port,store.searchProducts,Some(monographs))
+          monographs = new CanadianMonographAccess(store.canadianProducts,(code,din) => cache.resolve(code,din),
+            cache.cached,cache.knownUnavailable)
+          boundPort <- ProductSearchService.start(port,store.searchProducts,Some(monographs),
+            Some(monographs.defaultProduct(store.catalogDefault)))
           _ <- Console.printLine(s"Product search ready at http://127.0.0.1:$boundPort/products; leave this process running for editor autocomplete.")
           _ <- ZIO.never
         yield ()

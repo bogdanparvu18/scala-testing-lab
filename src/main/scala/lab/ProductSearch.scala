@@ -60,6 +60,17 @@ object ProductSearchQuery:
     }.toEither.left.map(_ => ProductSearchFailure(400,"INVALID_SEARCH_QUERY",
       "Use release=YYYY-MM-DD, q with 2–100 characters, and limit between 1 and 20."))
 
+  private[lab] def forDefault(raw: String, confirm: Boolean): Either[ProductSearchFailure,(ProductSearchQuery, Option[String])] =
+    Try {
+      val params = parameters(raw)
+      require(params.keySet == (if confirm then Set("release", "q", "rxcui") else Set("release", "q")))
+      require(!params("q").exists(_.isControl))
+      val id = params.get("rxcui")
+      require(id.forall(_.matches("[1-9][0-9]{0,19}")))
+      ProductSearchQuery(params("release"), TextKey.normalize(params("q")), 20) -> id
+    }.toEither.left.map(_ => ProductSearchFailure(400,"INVALID_DEFAULT_QUERY",
+      "Supply release and q. A confirmation also requires the exact RxCUI returned by discovery."))
+
 /** Runs on loopback. Checking an order only needs its source identifiers and dosing fields. */
 object ProductSearchService:
   private def respond(exchange: HttpExchange, status: Int, body: String): Unit =
@@ -100,13 +111,15 @@ object ProductSearchService:
 
   /** Port 0 is reserved for tests; Main requires an explicit nonzero port. */
   def start(port: Int, lookup: ProductSearchQuery => Task[ProductSearchResponse],
-      monographs: Option[CanadianMonographAccess] = None): ZIO[Scope,Throwable,Int] =
+      monographs: Option[CanadianMonographAccess] = None,
+      defaultProduct: Option[(ProductSearchQuery, Option[String]) => Task[CatalogDefaultResult]] = None): ZIO[Scope,Throwable,Int] =
     ZIO.acquireRelease(ZIO.attempt {
       require(port >= 0 && port <= 65535,"Invalid product-search port")
       val server=HttpServer.create(new InetSocketAddress("127.0.0.1",port),16)
       val executor=Executors.newSingleThreadExecutor()
       // DPD lookups, remote PDF downloads and PDF streams must not block keystroke completion.
       val documents=new ThreadPoolExecutor(3,3,0L,TimeUnit.SECONDS,new ArrayBlockingQueue[Runnable](12))
+      val defaults=new ThreadPoolExecutor(2,2,0L,TimeUnit.SECONDS,new ArrayBlockingQueue[Runnable](8))
       server.setExecutor(executor)
       server.createContext("/", exchange => {
         val localPort=server.getAddress.getPort
@@ -120,29 +133,43 @@ object ProductSearchService:
         val previewRequest=monographs.nonEmpty && path == "/monograph.pdf" && exchange.getRequestMethod == "GET"
         if !localClient && !previewRequest then
           error(exchange,ProductSearchFailure(403,"LOCAL_CLIENT_REQUIRED","Only local editor clients are supported."))
-        else if path != "/products" && !(monographs.nonEmpty && Set("/canadian-products","/monograph","/monograph-preview","/monograph.pdf","/validate-regimen").contains(path)) then
+        else if path != "/products" && !(path == "/default-product" && defaultProduct.nonEmpty) &&
+            !(monographs.nonEmpty && Set("/canadian-products","/monograph","/monograph-preview","/monograph.pdf","/validate-regimen").contains(path)) then
           error(exchange,ProductSearchFailure(404,"NOT_FOUND","Unknown endpoint."))
         else
           val method = if path == "/monograph" || path == "/validate-regimen" then "POST" else "GET"
-          if exchange.getRequestMethod != method then
-            exchange.getResponseHeaders.set("Allow",method)
-            error(exchange,ProductSearchFailure(405,"METHOD_NOT_ALLOWED",s"Use $method for this endpoint."))
+          val confirmation = path == "/default-product" && exchange.getRequestMethod == "POST"
+          if exchange.getRequestMethod != method && !confirmation then
+            val allowed = if path == "/default-product" then "GET, POST" else method
+            exchange.getResponseHeaders.set("Allow",allowed)
+            error(exchange,ProductSearchFailure(405,"METHOD_NOT_ALLOWED",s"Allowed methods: $allowed."))
           else if path == "/products" then
             complete(exchange,searchUnavailable)(ZIO.fromEither(ProductSearchQuery.parse(raw)).flatMap(lookup)) {
               response => respond(exchange,200,response.toJson)
             }
-          else if (method == "POST" || path == "/monograph-preview") && exchange.getRequestHeaders.getFirst("X-Aurora-Client") != "vscode" then
+          else if (method == "POST" || path == "/monograph-preview" || path == "/default-product") &&
+              exchange.getRequestHeaders.getFirst("X-Aurora-Client") != "vscode" then
             error(exchange,ProductSearchFailure(403,"LOCAL_CLIENT_REQUIRED","This endpoint requires an explicit local editor request."))
+          else if path == "/default-product" then
+            ProductSearchQuery.forDefault(raw, confirmation) match
+              case Left(problem) => error(exchange, problem)
+              case Right((q, pin)) =>
+                val pool = if confirmation then documents else defaults
+                try pool.execute(() => complete(exchange, searchUnavailable)(defaultProduct.get(q, pin)) {
+                  result => respond(exchange, 200, result.toJson)
+                })
+                catch case _: RejectedExecutionException => error(exchange, searchUnavailable)
           else
             try documents.execute(() => handleCanadian(exchange,path,raw,monographs.get,localClient))
             catch case _: RejectedExecutionException =>
               error(exchange,ProductSearchFailure(503,"MONOGRAPH_BUSY","The document service is busy. Please retry."))
       })
       server.start()
-      (server,executor,documents)
-    }) { (server,executor,documents) => ZIO.attempt {
+      (server,executor,documents,defaults)
+    }) { (server,executor,documents,defaults) => ZIO.attempt {
       server.stop(0)
       documents.shutdownNow()
+      defaults.shutdownNow()
       executor.shutdownNow()
       ()
     }.orDie }.map(_._1.getAddress.getPort)

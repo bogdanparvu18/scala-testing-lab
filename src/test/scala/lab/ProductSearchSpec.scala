@@ -12,11 +12,13 @@ object ProductSearchSpec extends ZIOSpecDefault:
   private val item=ProductSearchItem("10","synthetic aspirin tablet","SCD",release)
   private def lookup(query: ProductSearchQuery): Task[ProductSearchResponse] =
     ZIO.succeed(ProductSearchResponse("1",query.release,query.query,Vector(item),false))
-  private def request(port: Int,path: String,method: String = "GET",origin: Option[String] = None): Task[HttpResponse[String]] =
+  private def request(port: Int,path: String,method: String = "GET",origin: Option[String] = None,
+      editor: Boolean = false): Task[HttpResponse[String]] =
     ZIO.attemptBlocking {
       val builder=HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path"))
         .timeout(java.time.Duration.ofSeconds(5)).method(method,HttpRequest.BodyPublishers.noBody())
       origin.foreach(builder.header("Origin",_))
+      if editor then builder.header("X-Aurora-Client","vscode")
       HttpClient.newHttpClient().send(builder.build(),HttpResponse.BodyHandlers.ofString())
     }
   def spec = suite("Product autocomplete search")(
@@ -57,6 +59,26 @@ object ProductSearchSpec extends ZIOSpecDefault:
           response <- request(port,s"/products?release=$release&q=a")
         yield assertTrue(response.statusCode == 400,calls.get == 0,
           response.body.fromJson[ProductSearchError].toOption.exists(_.code == "INVALID_SEARCH_QUERY"))
+      }
+    },
+    test("catalog GET is read-only and POST requires an explicit RxCUI from the local editor") {
+      ZIO.scoped {
+        val path = s"/default-product?release=$release&q=EXA"
+        for
+          pins <- Ref.make(Vector.empty[Option[String]])
+          port <- ProductSearchService.start(0, lookup, defaultProduct = Some((q, pin) =>
+            pins.update(_ :+ pin).as(CatalogDefaultResult.noMatch(q))))
+          get <- request(port, path, editor = true)
+          post <- request(port, path + "&rxcui=123", "POST", editor = true)
+          noPin <- request(port, path, "POST", editor = true)
+          extra <- request(port, path + "&limit=1", editor = true)
+          unauthorized <- request(port, path)
+          fromBrowser <- request(port, path + "&rxcui=123", "POST", Some("https://example.com"), editor = true)
+          seen <- pins.get
+        yield assertTrue(get.statusCode == 200, post.statusCode == 200, noPin.statusCode == 400,
+          extra.statusCode == 400, unauthorized.statusCode == 403, fromBrowser.statusCode == 403,
+          seen == Vector(None, Some("123")), get.body.fromJson[CatalogDefaultResult].toOption.exists(r =>
+            r.query == "exa" && r.release == release && r.status == "not-found"))
       }
     },
     test("unknown release and database failures return JSON without internal details") {

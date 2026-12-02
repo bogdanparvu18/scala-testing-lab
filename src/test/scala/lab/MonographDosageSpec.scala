@@ -64,9 +64,9 @@ object MonographDosageSpec extends ZIOSpecDefault:
     },
     test("the matched Extra Strength patient leaflet retains the adult indication, whole-tablet alternatives and daily maximum") {
       for
-        result <- read(Seq("4 DOSAGE AND ADMINISTRATION", leaflet, pain, pain))(MonographRegimen.inspect(_, aspirin, "198471"))
+        result <- read(Seq("4 DOSAGE AND ADMINISTRATION", leaflet, pain, pain))(MonographRegimen.inspect(_, aspirin))
         different <- read(Seq(leaflet, pain.replace("1 or 2", "2 or 3").replace("4 to 6", "5 to 7").replace("8 tablets", "9 tablets")))(
-          MonographRegimen.inspect(_, aspirin, "198471"))
+          MonographRegimen.inspect(_, aspirin))
       yield
         val suggestion = result._2.head
         val rule = suggestion.rule
@@ -79,8 +79,8 @@ object MonographDosageSpec extends ZIOSpecDefault:
           different._2.exists(s => s.dose == "1000 mg" && s.frequency == "q5-7h PRN" && s.rule.maxDailyMg.contains(BigDecimal(4500))))
     },
     test("a leaflet cannot supply another identity, presentation, indication or ambiguous/qualified administration") {
-      val stale = Vector(aspirin.copy(din = "02150328"), aspirin.copy(drugCode = 1), aspirin.copy(brandName = "ASPIRIN"),
-        aspirin.copy(ingredients = Vector("ACETYLSALICYLIC ACID 325 MG")), aspirin.copy(ingredientNames = Vector("other")),
+      val stale = Vector(aspirin.copy(brandName = "ASPIRIN"),
+        aspirin.copy(ingredients = Vector("ACETYLSALICYLIC ACID 325 MG")), aspirin.copy(ingredientNames = Vector("aspirin", "other")),
         aspirin.copy(strength = Some("325 mg")), aspirin.copy(forms = Vector("CAPSULE")), aspirin.copy(routes = Vector("RECTAL")))
       val changed = Vector(Vector(pain), Vector(leaflet.replace("500mg", "325mg"), pain),
         Vector(leaflet, "PATIENT MEDICATION INFORMATION\nASPIRIN Regular Strength", pain),
@@ -88,12 +88,60 @@ object MonographDosageSpec extends ZIOSpecDefault:
         Vector(leaflet, pain.replace("Usual dose:", "Other dose:")), Vector(leaflet, pain.replace("as necessary, ", "")),
         Vector(leaflet, pain.replace("8 tablets daily", "8 tablets daily unless otherwise directed")),
         Vector(leaflet, pain.replace("Dose for Migraine and Associated Symptoms", "Other instructions")),
+        Vector(leaflet, pain.replace("Dose for Migraine and Associated Symptoms", "Dose for Pain and Fever")),
+        Vector(leaflet, pain, "Adults >=18 years: Dose for Pain And Fever: Consult a clinician."),
         Vector(leaflet, pain, pain.replace("4 to 6", "6 to 8")), Vector(leaflet, pain, pain.replace("1 or 2", "ask about")))
       for
         wrong <- read(Seq(leaflet, pain))(file =>
-          stale.map(p => MonographRegimen.inspect(file, p, "198471")._2) :+ MonographRegimen.inspect(file, aspirin, "123")._2)
-        ambiguous <- ZIO.foreach(changed)(pages => read(pages)(MonographRegimen.inspect(_, aspirin, "198471")._2))
+          stale.map(p => MonographRegimen.inspect(file, p)._2))
+        ambiguous <- ZIO.foreach(changed)(pages => read(pages)(MonographRegimen.inspect(_, aspirin)._2))
       yield assertTrue(wrong.forall(_.isEmpty), ambiguous.forall(_.isEmpty))
+    },
+    test("an unseen tablet with a product-matched leaflet can supply a simple adult dose without an analgesic indication") {
+      val selected = CanadianProduct("00000091", 91, "North Tablet", Vector("EXAMPLE 15 MG"), Vector("TABLET"), Vector("ORAL"),
+        Some("15 mg"), Vector("example"))
+      val heading = "PATIENT MEDICATION INFORMATION\nNorth Tablet\nExample tablets USP, 15 mg"
+      val dose = "How to take North Tablet:\nUsual dose:\nAdults: Take one tablet once daily.\nOverdose:"
+      for
+        valid <- read(Seq(heading, dose))(MonographRegimen.inspect(_, selected)._2)
+        unverified <- read(Seq(heading, dose.replace("once daily.", "once daily if the initial dose fails.")))(MonographRegimen.inspect(_, selected)._2)
+      yield assertTrue(valid.exists(s => s.dose == "15 mg" && s.frequency == "QD" && s.page == 2), unverified.isEmpty)
+    },
+    test("each dose keeps its own frequency in a two-interval consumer passage") {
+      val selected = CanadianProduct("00000091", 91, "Sample Tablets", Vector("EXAMPLE 25 MG"), Vector("TABLET"), Vector("ORAL"),
+        Some("25 mg"), Vector("example"))
+      val title = "PART III: CONSUMER INFORMATION\nSample Tablets\nExample Tablets USP, 25 mg"
+      val dose = "PROPER USE OF THIS MEDICATION\nUsual dose:\nAdults and children 12 years and over: " +
+        "Take 1 (every 4 hours) or 2 (every 6 to 8 hours) tablets as needed.\nDo not exceed 6 tablets in 24 hours, unless directed by a physician. " +
+        "Do not use longer than 3 days for a fever or 5 days for pain relief.\nOverdose:"
+      for result <- read(Seq(title, dose))(MonographRegimen.inspect(_, selected)._2)
+      yield
+        val first = result.head
+        val rule = first.rule
+        assertTrue(first.dose == "25 mg", first.frequency == "q4h PRN", rule.maxDailyMg.contains(BigDecimal(150)),
+          rule.violations(Some(Dose(50,"mg")), Some("Q6-8H PRN")).isEmpty,
+          rule.violations(Some(Dose(50,"mg")), Some("Q4H PRN")).map(_.field) == Vector("frequency"),
+          rule.violations(Some(Dose(25,"mg")), Some("Q6H PRN")).nonEmpty,
+          rule.violations(None, Some("Q4-8H PRN")).nonEmpty)
+    },
+    test("a professional table must match the product, active ingredient, strength, tablet count and 24-hour limits") {
+      val selected = CanadianProduct("00000092", 92, "North", Vector("EXAMPLE 50 MG"), Vector("TABLET"), Vector("ORAL"),
+        Some("50 mg"), Vector("example"))
+      val heading = "4 DOSAGE AND ADMINISTRATION\n4.2 Recommended Dose and Dosage Adjustment\nMild to moderate pain or fever.\n" +
+        "Adults: Single oral dose may be taken every 6 to 8 hours, as required, not to exceed the maximum daily dose (300 mg) in 24 hours.\n" +
+        "Product\nStrength\n(example mg/tablet)\nSingle Oral Dose Maximum Daily Dose (300 mg)\n"
+      val rows = "North\n50 mg 1 or 2 tablets 6 tablets\nNorth\n100 mg 1 tablet 3 tablets\n"
+      val end = "Children: See children's formulations.\nOVERDOSAGE"
+      for
+        ok <- inspect(heading + rows + end, selected)
+        duplicate <- inspect(heading + rows + rows + end, selected)
+        wrongIngredient <- inspect(heading.replace("example mg/tablet", "unrelated mg/tablet") + rows + end, selected)
+        wrongCap <- inspect(heading + rows.replace("6 tablets","8 tablets") + end, selected)
+        wrongTitle <- inspect(heading + rows + end, selected.copy(brandName = "North XR"))
+        damaged <- inspect(heading + "North\n50 mg ask a clinician\nOther\n50 mg 1 tablet 6 tablets\n" + end, selected)
+        boundary <- inspect(heading + rows, selected)
+      yield assertTrue(ok.exists(s => s.dose == "50 mg" && s.frequency == "q6-8h PRN" && s.rule.maxDailyMg.contains(BigDecimal(300))),
+        duplicate.isEmpty, wrongIngredient.isEmpty, wrongCap.isEmpty, wrongTitle.isEmpty, damaged.isEmpty, boundary.isEmpty)
     },
     test("extracts the explicit written amount and retains the interval, PRN, limits and age group") {
       val source = group + "10 mg tablet: 10 mg once daily.\n" + explicit
@@ -121,6 +169,20 @@ object MonographDosageSpec extends ZIOSpecDefault:
           fields("20", "mg", "PRN") == Vector("frequency"),
           fields("20", "mg", "Q5-7H PRN") == Vector("frequency"),
           rule.violations(None, None).isEmpty)
+    },
+    test("a separately labelled initial tablet dose never approves a conditional escalation or invents PRN") {
+      val first = "20 mg tablet/caplet: Take 1 every 4 to 6 hours. If pain or fever does not respond to 1 tablet/caplet, " +
+        "take 2 tablets/caplets at next dose. Do not take more than 12 tablets/caplets per day."
+      for
+        valid <- inspect(group + first)
+        changed <- inspect(group + first.replace("at next dose", "immediately"))
+        forms <- inspect(group + first.replace("12 tablets/caplets", "12 capsules"))
+      yield
+        val draft = valid.head
+        assertTrue(draft.dose == "20 mg", draft.frequency == "q4-6h", draft.context.contains("Initial dose"),
+          draft.rule.violations(Some(Dose(40, "mg")), Some("4H")).map(_.field) == Vector("dose"),
+          draft.rule.violations(None, Some("4-6H PRN")).map(_.field) == Vector("frequency"),
+          changed.isEmpty, forms.isEmpty)
     },
     test("scheduled intervals account for the written 24-hour maximum and exact-once-daily equivalence") {
       val source = group + "20 mg tablet: 20 mg to 60 mg every 5 to 6 hours, not to exceed 0.2 g per day."

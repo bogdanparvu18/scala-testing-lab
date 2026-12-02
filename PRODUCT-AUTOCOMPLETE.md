@@ -38,9 +38,9 @@ The service's PostgreSQL credentials come from its environment, not from the ext
 GET /products?release=2026-10-05&q=aspi&limit=20
 ```
 
-This endpoint is available for catalog searches. The editor’s Tab shortcut verifies its configured identifiers through `/canadian-products`.
+The free catalog list remains available through `/products`. For inline completion, the companion extension calls `/default-product?release=…&q=…` for a typed ingredient or brand. The response specifies the normalized query, release and status (`selected`, `not-found`, `ambiguous` or `unsupported`). A selection includes its exact RxCUI, DIN, official display, ingredient names, route and supported strength. A workspace can pin an exact presentation using `clinicalDsl.rxnorm.defaultProducts`. Pins are optional.
 
-The service returns `schemaVersion`, `release`, normalized `query`, `items`, and `hasMore`. Each item has string fields `rxcui`, `display`, `tty`, and `release`. Only **SCD/SBD** concepts are returned, including products matched through imported synonyms. RxCUIs remain strings.
+The `/products` endpoint returns `schemaVersion`, `release`, normalized `query`, `items`, and `hasMore`. Each item has string fields `rxcui`, `display`, `tty`, and `release`. Only **SCD/SBD** concepts are returned, including products matched through imported synonyms. RxCUIs remain strings.
 
 Queries use NFKC/whitespace/case normalization and literal prefix matching. `%`, `_`, and backslash in user input are escaped rather than interpreted as SQL wildcards. Prefixes contain 2–100 normalized characters; result limits are 1–20. The database query uses a bounded-prefix index, prepared parameters, and a query timeout. Results are deduplicated by product and sorted deterministically by display and ID. `hasMore` tells the editor that the result set was truncated.
 
@@ -48,7 +48,7 @@ The endpoint accepts no document or patient payload, performs no binding writes,
 
 ## Persisted selection
 
-Type `ac` or `ace` and press **Tab** to apply the configured Tylenol Extra Strength product, or type `as` or `asp` for aspirin. A brand prefix such as `tyle` also identifies the Tylenol default. Matching uses the configured shortcut and substance search terms. An ambiguous prefix needs more characters. Tab immediately after the colon uses the workspace default marked with `default: true`. The medication name comes from the matched RxNorm ingredients. An existing declaration such as `Medication MorningMedication: ace` takes that name as well, and its linked Plan references follow the rename. A rename that would break a Plan in another file is declined. If the name already exists, the editor uses an available suffix such as `acetaminophen_2`.
+Type an ingredient or brand prefix on a new line in a trusted VS Code workspace. For example, type `ibu` for ibuprofen, or `tyl` or `tyle` for Tylenol. Once the local service verifies the product and its source, the editor previews the declaration. Press **Tab** to insert it as editable text. The Medication name comes from the product’s RxNorm ingredients. Existing same-file Plan references follow a renamed declaration.
 
 For the configured Tylenol Extra Strength tablet and the cached English monograph described below, the editable declaration is
 
@@ -96,7 +96,8 @@ An exact RxCUI with its canonical display can carry `strength` alone. Scala read
 | File | Responsibility |
 | --- | --- |
 | `ProductSearch.scala` | Request/response types, bounds, HTTP handling and service lifecycle. |
-| `PostgresStore.scala` | Indexed prefix search and explicit-ID snapshot loading. |
+| `PostgresStore.scala` | Indexed ingredient/brand discovery, verified Canadian presentations and explicit-ID snapshot loading. |
+| `CatalogDefault.scala` | Selection within a verified family and confirmation against equivalent Canadian presentations. |
 | `db/schema.sql` | Bounded lexical-prefix index over the imported release. |
 | `Domain.scala` | ProductBinding type and versioned input validation. |
 | `Resolver.scala` | Authoritative bound-product resolution without fallback. |
@@ -110,10 +111,19 @@ The shipped Tylenol shortcut refers to **TYLENOL EXTRA STRENGTH**, DIN `00559407
 
 | Action | Lookup |
 | --- | --- |
-| Preview the declaration while typing | After verifying the configured presentation, `GET /monograph-preview?release=…&rxcui=…&din=…` with `X-Aurora-Client: vscode` reads a previously verified local PDF for that DIN. The read-only preview can show a supported regimen without changing the order or starting a download. |
-| Apply the configured default with Tab | `GET /canadian-products?release=…&rxcui=…` checks the exact product and finds its configured DIN among the eligible DPD presentations. The result includes canonical RxNorm `ingredientNames`, Canadian `routes` and the verified `strength` for a supported single ingredient. |
-| Fill the order | `POST /monograph?release=…&rxcui=…&din=…`, with `X-Aurora-Client: vscode`, verifies the presentation and reads the cached PDF. On first access it looks up the DPD page by drug code, checks the DIN and follows the official document link. |
+| Discover a catalog product | `GET /default-product?release=…&q=…` finds a Canadian presentation and checks the local PDF cache. The response includes a selection reason and `regimenVerified`. |
+| Verify an unconfigured product | `POST /default-product?release=…&q=…&rxcui=…` confirms the same RxCUI. It may download up to four uncached equivalent Canadian presentations to find a supported passage. The final DIN and PDF belong to the same formulation. |
+| Verify a workspace preference | `GET /canadian-products?release=…&rxcui=…` resolves the pinned DIN. `GET /monograph-preview` reads the verified local PDF. If needed, `POST /monograph` retrieves that DIN’s official PDF. Both monograph endpoints take `release`, `rxcui` and `din`. |
+| Preview and accept | While the user types, the trusted extension can start verification and a first-use download in the background. Tab accepts the displayed product and inserts editable fields. Requests use the loopback service and the `X-Aurora-Client: vscode` header. |
 | Inspect the source | Run **Open Health Canada Product Monograph** with the cursor in the Medication. The signed `/monograph.pdf` URL identifies the confirmed DIN, release, product and checksum. |
+
+For an ingredient or brand with a single verified Canadian family, the default policy prefers the lowest marketed strength of a plain, single-ingredient oral tablet. Other formulations must resolve uniquely. When several DINs represent that same RxCUI, the service checks the equivalent Canadian presentations for a verifiable regimen. The ranking is deterministic and uses no prescribing-volume data. Ambiguous prefixes need more letters. An explicit workspace preference pins both the RxCUI and the DIN.
+
+The shared bootstrap manifest includes ibuprofen 200 mg tablets, DIN `02439689`. The general adult dosage table for mild to moderate pain or fever is on page 6 of the December 23, 2025 document. [Canadian ibuprofen monograph, page 6](https://pdf.hres.ca/dpd_pm/00082918.PDF#page=6).
+
+```text
+Medication ibuprofen: dose 200 mg route PO frequency 4-6H PRN strength 200 mg
+```
 
 The second shipped default is Aspirin Extra Strength, the 500 mg oral tablet (RxCUI `198471`, DIN `02150336`). Page 57 of the November 18, 2026 monograph gives a pain and fever regimen for adults aged 18 and over. Each dose is one or two tablets, up to eight tablets daily. The extractor uses one tablet as the editable starting dose and retains the interval, as-needed condition and limits. The migraine and cardiovascular indications have their own instructions. [Aspirin monograph, page 57](https://pdf.hres.ca/dpd_pm/00086743.PDF#page=57).
 
@@ -129,11 +139,11 @@ The candidate lookup compares all supported active ingredients and strengths, ro
 
 An available monograph includes `regimenSuggestions`. Each item has `dose`, `frequency`, the one-based physical PDF `page`, the applicable `context` and the source `evidence`. The response also includes the source URL, PDF checksum, revision when known, and a signed local preview link. The fields come from the dosage passage of that PDF. The catalog strength helps identify the passage. The extractor keeps as-needed qualifiers and interval ranges. Where the source gives a supported dose range for a matching whole tablet, the lower written dose is the editable starting value.
 
-For Aspirin Extra Strength, the extractor can also read the presentation-specific patient leaflet and its adult pain and fever instruction. The professional dosage-section extractor recognizes an explicit immediate-release heading, a general adult age group, and a strength-labelled row for a single-ingredient oral tablet or capsule. The row must give an amount and an hourly or once-daily schedule. Tables, weight-based dosing, modified-release products, unrecognized layouts and conflicting instructions produce an empty suggestions list. The cached PDF remains available for the clinician to consult. Product resolution verifies the terminology binding. It does not assess the clinical suitability of an edited schedule.
+The extractors recognize bounded English layouts for adult instructions in the professional dosage section or a presentation-specific patient leaflet. They can read supported strength-labelled rows, tablet-count tables with a common interval, and explicit tablet-count/interval pairs. Source cues identify the product and strength and keep special-population and indication-specific instructions separate. A fixed mass or tablet count, interval and `PRN` qualifier must have supporting text. Unrecognized layouts, conflicting passages and weight-dependent regimens can leave the suggestions list empty. The cached PDF remains available for review.
 
 ### Validating manual edits
 
-Langium and the final Scala resolver use the same rule extracted from the same PDF. The rule contains inclusive mass and hourly interval bounds, the as-needed condition and any supported single-dose and daily maximum. When the passage lists discrete tablet counts, `allowedDosesMg` preserves those choices. For the aspirin example this permits 500 mg and 1000 mg per dose and rejects 750 mg. Equivalent mass units are converted before comparison. Fixed or narrower intervals qualify when they remain inside the source range and preserve its as-needed condition. A fixed schedule is also checked against the 24-hour limit if the passage supplies one. With PRN the report retains the daily ceiling for review because actual administration times are unknown.
+Langium and the final Scala resolver use the same rule extracted from the same PDF. The rule contains inclusive mass and hourly interval bounds, the as-needed condition and any supported single-dose and daily maximum. When the passage lists discrete tablet counts, `allowedDosesMg` preserves those choices. For the aspirin example this permits 500 mg and 1000 mg per dose and rejects 750 mg. When a passage assigns different intervals to different tablet counts, the linked alternatives are checked together. Equivalent mass units are converted before comparison. Fixed or narrower intervals qualify when they remain inside the source range and preserve its as-needed condition. A fixed schedule is also checked against the 24-hour limit if the passage supplies one. With PRN the report retains the daily ceiling for review because actual administration times are unknown.
 
 The local editor posts JSON to `/validate-regimen` with `X-Aurora-Client: vscode` and `Content-Type: application/json`. It supplies `release`, `rxcui`, `din`, `sha256` and the fields being checked (`dose` with `amount` and `unit`, and/or `frequency`). The response contains a status (`valid`, `invalid` or `unverified`), field-specific `issues` and a source page when available. Validation uses the locally verified cache and sends no patient information.
 
@@ -147,6 +157,6 @@ A pinned mention uses AST schema `3`, policy `explicit-monograph-v1` and `monogr
 
 ### Keeping documents on a tester’s computer
 
-The shared list in `src/main/resources/monographs.tsv` records the DPD drug code, DIN, verified English PDF URL, revision date, SHA-256 and product name. Add a verified entry to distribute a presentation to other installations on their next bootstrap. If the product page is temporarily unreachable on first use during setup, the installer can retrieve the previously verified document from its official PDF URL and requires an exact checksum match. It reports when it uses this fallback. An explicit withdrawal on the DPD page takes precedence. Each tester keeps their additional selections locally. The service and bootstrap use the same Scala checkout as their working directory. Inside the managed Docker runtime the cache is `/workspace/repos/scala-testing-lab/data/monographs/`.
+The shared list in `src/main/resources/monographs.tsv` records the DPD drug code, DIN, verified English PDF URL, revision date, SHA-256 and product name. These entries prefetch the included documents on bootstrap. Other products are discovered from the imported catalogs and their PDFs are downloaded on first use. If the product page is temporarily unreachable on first use during setup, the installer can retrieve the previously verified document from its official PDF URL and requires an exact checksum match. It reports when it uses this fallback. An explicit withdrawal on the DPD page takes precedence. Each tester keeps their additional selections locally. The service and bootstrap use the same Scala checkout as their working directory. Inside the managed Docker runtime the cache is `/workspace/repos/scala-testing-lab/data/monographs/`.
 
 The `documents/` directory contains one PDF per SHA-256 checksum. The `products/` directory records the DIN-to-document association, including source URL and revision when available. Bootstrap checks the shared list and this machine’s previous selections for updated DPD links. A change creates a new active association and keeps earlier PDFs on disk. A network failure with a previously verified local PDF emits a warning and retains that copy. A failed first download reports the DIN and a retry command. If Health Canada explicitly lists no electronic monograph, the product is marked accordingly. Git tracks the shared index and ignores the machine’s downloaded files.
