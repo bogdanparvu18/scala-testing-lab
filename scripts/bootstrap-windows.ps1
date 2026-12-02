@@ -818,6 +818,19 @@ function Assert-ManagedPostgresDirectory {
     $unexpected = @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop | Where-Object { $_.Name -notin @('distribution', 'distribution.json') })
     if ($unexpected.Count) { throw "Existing files in '$directory' prevent initialization. Recover that setup before retrying." }
 }
+function Invoke-PostgresStart([string]$Executable, [string[]]$Arguments) {
+    # Wait only for the startup command. A PowerShell output pipe can remain
+    # open in the long-lived PostgreSQL child after pg_ctl reports success.
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = $Executable
+    $start.UseShellExecute = $false
+    $start.Arguments = (@($Arguments | ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' ')
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw "PostgreSQL startup command '$Executable' failed (exit $($process.ExitCode))." }
+    } finally { $process.Dispose() }
+}
 function Initialize-NewLocalPostgres {
     $managed = Get-ManagedPostgresCluster
     $bin = [IO.Path]::GetFullPath((Split-Path -Parent $PsqlPath))
@@ -857,7 +870,7 @@ function Initialize-NewLocalPostgres {
     $listenHost = if ($PgHost -eq '::1') { '::1' } else { '127.0.0.1' }
     $log = Join-Path (Split-Path $managed.dataDirectory -Parent) 'server.log'
     Write-Host "Starting managed PostgreSQL at '$($managed.dataDirectory)' on ${listenHost}:$Port."
-    Run { & $pgCtl -D $managed.dataDirectory -l $log -w -t $StartupTimeoutSeconds start } | Out-Host
+    Invoke-PostgresStart $pgCtl @('-D', $managed.dataDirectory, '-l', $log, '-w', '-t', [string]$StartupTimeoutSeconds, 'start')
     return $true
 }
 function Resolve-SystemTool([string]$Name, [string]$ExplicitPath) {
@@ -1527,9 +1540,9 @@ function Invoke-DockerRuntime {
         if (-not $env:PGPASSWORD) { $env:PGPASSWORD = [string]$secrets.password }
         if (-not $databaseContainer) {
             Write-Host "Using PostgreSQL image $($seed.name); mounting $VolumeName at $($seed.mount)."
-            Run { docker.exe run -d --restart unless-stopped --name $ContainerName -e "POSTGRES_USER=$DbUser" -e POSTGRES_DB=rxnorm_public -e POSTGRES_PASSWORD -p "127.0.0.1:${Port}:5432" -v "${VolumeName}:$($seed.mount)" $seed.name } | Out-Host
+            Invoke-PostgresStart $DockerExecutable @('run', '-d', '--restart', 'unless-stopped', '--name', $ContainerName, '-e', "POSTGRES_USER=$DbUser", '-e', 'POSTGRES_DB=rxnorm_public', '-e', 'POSTGRES_PASSWORD', '-p', "127.0.0.1:${Port}:5432", '-v', "${VolumeName}:$($seed.mount)", $seed.name)
             $databaseContainer = @(Run { docker.exe container inspect $ContainerName } | ConvertFrom-Json)[0]
-        } elseif (-not $databaseContainer.State.Running) { Run { docker.exe start $ContainerName } | Out-Host }
+        } elseif (-not $databaseContainer.State.Running) { Invoke-PostgresStart $DockerExecutable @('start', $ContainerName) }
         $deadline = (Get-Date).AddSeconds($StartupTimeoutSeconds)
         do {
             $probePreference = $ErrorActionPreference
