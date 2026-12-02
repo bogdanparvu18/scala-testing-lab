@@ -24,7 +24,8 @@ Configure the companion VS Code extension:
   "clinicalDsl.rxnorm.searchUrl": "http://127.0.0.1:8765",
   "clinicalDsl.rxnorm.release": "2026-10-05",
   "clinicalDsl.rxnorm.defaultProducts": {
-    "Tylenol": { "rxcui": "209459", "din": "00559407" }
+    "Tylenol": { "rxcui": "209459", "din": "00559407", "substances": ["acetaminophen"], "default": true },
+    "aspirin": { "rxcui": "198471", "din": "02150336" }
   }
 }
 ```
@@ -47,15 +48,15 @@ The endpoint accepts no document or patient payload, performs no binding writes,
 
 ## Persisted selection
 
-The setting above maps a medication shortcut to one preferred RxNorm product and Canadian presentation. Set the preference explicitly for each commonly used product. With the imported release and service ready, type `tyle` on a new line or after an existing alias, such as `Medication MorningMedication: tyle`. Press **Tab** to apply the configured default directly. A standalone prefix generates the first available numbered medication alias, such as `Med1` or `Med2`. The named form keeps `MorningMedication` for Plan references. A prefix must match a unique configured shortcut, or you can type the full shortcut. A setting with one shortcut also accepts Tab immediately after the colon.
+Type `ac` or `ace` and press **Tab** to apply the configured Tylenol Extra Strength product, or type `as` or `asp` for aspirin. A brand prefix such as `tyle` also identifies the Tylenol default. Matching uses the configured shortcut and substance search terms. An ambiguous prefix needs more characters. Tab immediately after the colon uses the workspace default marked with `default: true`. The medication name comes from the matched RxNorm ingredients. An existing declaration such as `Medication MorningMedication: ace` takes that name as well, and its linked Plan references follow the rename. A rename that would break a Plan in another file is declined. If the name already exists, the editor uses an available suffix such as `acetaminophen_2`.
 
 For the configured Tylenol Extra Strength tablet and the cached English monograph described below, the editable declaration is
 
 ```text
-Medication MorningMedication: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
+Medication acetaminophen: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
 ```
 
-Hover over **Product Details** beneath the declaration or click it to see the canonical product name, RxCUI, DIN and release. The order retains its local alias. The editor stores the exact identity and the verified PDF revision in separate machine-readable comments above the declaration. Saving, reopening or sharing the source preserves the selection. A later change to the editor preference applies to future completions.
+Hover over **Product Details** beneath the declaration or click it to see the canonical product name, RxCUI, DIN and release. The editor stores the exact identity and the verified PDF revision in separate machine-readable comments above the declaration. Saving, reopening or sharing the source preserves the selection. A later change to the editor preference applies to future completions.
 
 The bridge includes the stored identity in the exported mention. For the example above it exports
 
@@ -77,7 +78,7 @@ Existing inline `product` and `rxcui` declarations remain readable. If the exact
 
 Mixed requests retain normal name resolution for their unbound mentions. The resolution report remains schema `2` and echoes the original binding. The source declaration and UTF-16 locations are preserved.
 
-For a bound mention, `originalText` is a **local DSL alias**. Resolution fetches the selected RxCUI directly, checks its release, SCD/SBD type, and exact canonical display name when supplied, and derives ingredients through the existing permitted relationship paths. Renaming the alias cannot change the selected terminology concept.
+In a bound mention, `originalText` is the local Medication name used by the Plan. For a new default it is derived from the verified RxNorm ingredients. Resolution fetches the selected RxCUI directly, checks its release, SCD/SBD type, and exact canonical display name when supplied, and derives ingredients through the existing permitted relationship paths.
 
 | Conflict | Behavior |
 | --- | --- |
@@ -109,9 +110,16 @@ The shipped Tylenol shortcut refers to **TYLENOL EXTRA STRENGTH**, DIN `00559407
 
 | Action | Lookup |
 | --- | --- |
-| Apply the configured default with Tab | `GET /canadian-products?release=…&rxcui=…` checks the exact product and finds its configured DIN among the eligible DPD presentations. The result includes `routes` and, for a matched single ingredient, `strength`. |
+| Preview the declaration while typing | After verifying the configured presentation, `GET /monograph-preview?release=…&rxcui=…&din=…` with `X-Aurora-Client: vscode` reads a previously verified local PDF for that DIN. The read-only preview can show a supported regimen without changing the order or starting a download. |
+| Apply the configured default with Tab | `GET /canadian-products?release=…&rxcui=…` checks the exact product and finds its configured DIN among the eligible DPD presentations. The result includes canonical RxNorm `ingredientNames`, Canadian `routes` and the verified `strength` for a supported single ingredient. |
 | Fill the order | `POST /monograph?release=…&rxcui=…&din=…`, with `X-Aurora-Client: vscode`, verifies the presentation and reads the cached PDF. On first access it looks up the DPD page by drug code, checks the DIN and follows the official document link. |
 | Inspect the source | Run **Open Health Canada Product Monograph** with the cursor in the Medication. The signed `/monograph.pdf` URL identifies the confirmed DIN, release, product and checksum. |
+
+The second shipped default is Aspirin Extra Strength, the 500 mg oral tablet (RxCUI `198471`, DIN `02150336`). Page 57 of the November 18, 2026 monograph gives a pain and fever regimen for adults aged 18 and over. Each dose is one or two tablets, up to eight tablets daily. The extractor uses one tablet as the editable starting dose and retains the interval, as-needed condition and limits. The migraine and cardiovascular indications have their own instructions. [Aspirin monograph, page 57](https://pdf.hres.ca/dpd_pm/00086743.PDF#page=57).
+
+```text
+Medication aspirin: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
+```
 
 New declarations receive every supported field with sufficient evidence. Missing or ambiguous dosage passages leave dose and frequency for the clinician. The editor can still fill the verified catalog route and strength. An edited order retains its existing values. Use the final command to check the edited dose and frequency against the pinned PDF.
 
@@ -121,11 +129,11 @@ The candidate lookup compares all supported active ingredients and strengths, ro
 
 An available monograph includes `regimenSuggestions`. Each item has `dose`, `frequency`, the one-based physical PDF `page`, the applicable `context` and the source `evidence`. The response also includes the source URL, PDF checksum, revision when known, and a signed local preview link. The fields come from the dosage passage of that PDF. The catalog strength helps identify the passage. The extractor keeps as-needed qualifiers and interval ranges. Where the source gives a supported dose range for a matching whole tablet, the lower written dose is the editable starting value.
 
-This version recognizes English dosage sections with an explicit immediate-release heading, a general adult age group, and a strength-labelled row for a single-ingredient oral tablet or capsule. The row must give an amount and an hourly or once-daily schedule. Tables, weight-based dosing, modified-release products, unrecognized layouts and conflicting instructions produce an empty suggestions list. The cached PDF remains available for the clinician to consult. Product resolution verifies the terminology binding. It does not assess the clinical suitability of an edited schedule.
+For Aspirin Extra Strength, the extractor can also read the presentation-specific patient leaflet and its adult pain and fever instruction. The professional dosage-section extractor recognizes an explicit immediate-release heading, a general adult age group, and a strength-labelled row for a single-ingredient oral tablet or capsule. The row must give an amount and an hourly or once-daily schedule. Tables, weight-based dosing, modified-release products, unrecognized layouts and conflicting instructions produce an empty suggestions list. The cached PDF remains available for the clinician to consult. Product resolution verifies the terminology binding. It does not assess the clinical suitability of an edited schedule.
 
 ### Validating manual edits
 
-Langium and the final Scala resolver use the same rule extracted from the same PDF. The rule contains inclusive mass and hourly interval bounds, the as-needed condition and any supported single-dose and daily maximum. Equivalent mass units are converted before comparison. Fixed or narrower intervals qualify when they remain inside the source range and preserve its as-needed condition. A fixed schedule is also checked against the 24-hour limit if the passage supplies one. With PRN the report retains the daily ceiling for review because actual administration times are unknown.
+Langium and the final Scala resolver use the same rule extracted from the same PDF. The rule contains inclusive mass and hourly interval bounds, the as-needed condition and any supported single-dose and daily maximum. When the passage lists discrete tablet counts, `allowedDosesMg` preserves those choices. For the aspirin example this permits 500 mg and 1000 mg per dose and rejects 750 mg. Equivalent mass units are converted before comparison. Fixed or narrower intervals qualify when they remain inside the source range and preserve its as-needed condition. A fixed schedule is also checked against the 24-hour limit if the passage supplies one. With PRN the report retains the daily ceiling for review because actual administration times are unknown.
 
 The local editor posts JSON to `/validate-regimen` with `X-Aurora-Client: vscode` and `Content-Type: application/json`. It supplies `release`, `rxcui`, `din`, `sha256` and the fields being checked (`dose` with `amount` and `unit`, and/or `frequency`). The response contains a status (`valid`, `invalid` or `unverified`), field-specific `issues` and a source page when available. Validation uses the locally verified cache and sends no patient information.
 

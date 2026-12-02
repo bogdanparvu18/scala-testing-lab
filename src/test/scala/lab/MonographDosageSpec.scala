@@ -39,6 +39,13 @@ object MonographDosageSpec extends ZIOSpecDefault:
   private val product = CanadianProduct("00000001", 1, "Example", Vector("EXAMPLE 20 MG"), Vector("TABLET"), Vector("ORAL"))
   private val group = "4 DOSAGE AND ADMINISTRATION\nImmediate Release:\nAdults and children 15 years of age and older\n"
   private val explicit = "20 mg tablet/caplet: 20 mg to 40 mg every 6 to 8 hours, as required,\nnot to exceed 80 mg per day."
+  private val aspirin = CanadianProduct("02150336", 19475, "ASPIRIN EXTRA STRENGTH",
+    Vector("ACETYLSALICYLIC ACID 500 MG"), Vector("TABLET"), Vector("ORAL"), Some("500 mg"), Vector("aspirin"))
+  private val leaflet = "PATIENT MEDICATION INFORMATION\nASPIRIN® Extra Strength\nacetylsalicylic acid (ASA) tablets, USP, 500mg"
+  private val pain = "How to take ASPIRIN® Extra Strength:\nUsual dose:\n" +
+    "Adults >=18 years: Dose for Pain And Fever: 1 or 2 tablets with a glass (250mL) of milk or water\n" +
+    "every 4 to 6 hours as necessary, up to 8 tablets daily\n" +
+    "Dose for Migraine and Associated Symptoms (light and sound sensitivity): see instructions."
   private def inspect(text: String, selected: CanadianProduct = product): Task[Vector[RegimenSuggestion]] =
     read(Seq(text))(MonographRegimen.inspect(_, selected)._2)
 
@@ -54,6 +61,39 @@ object MonographDosageSpec extends ZIOSpecDefault:
         old <- locate("Dosage and Administration:")
         missing <- locate("Dosage and Administration....... 7", "")
       yield assertTrue(old.contains(1), missing.isEmpty)
+    },
+    test("the matched Extra Strength patient leaflet retains the adult indication, whole-tablet alternatives and daily maximum") {
+      for
+        result <- read(Seq("4 DOSAGE AND ADMINISTRATION", leaflet, pain, pain))(MonographRegimen.inspect(_, aspirin, "198471"))
+        different <- read(Seq(leaflet, pain.replace("1 or 2", "2 or 3").replace("4 to 6", "5 to 7").replace("8 tablets", "9 tablets")))(
+          MonographRegimen.inspect(_, aspirin, "198471"))
+      yield
+        val suggestion = result._2.head
+        val rule = suggestion.rule
+        assertTrue(result._1.contains(3), result._2.size == 1, suggestion.page == 3,
+          suggestion.dose == "500 mg", suggestion.frequency == "q4-6h PRN",
+          suggestion.context.contains("Pain and fever in adults 18 years and older"), suggestion.evidence.contains("8 tablets daily"),
+          !suggestion.evidence.contains("Migraine"), rule.maxSingleMg.contains(BigDecimal(1000)), rule.maxDailyMg.contains(BigDecimal(4000)),
+          rule.violations(Some(Dose(750, "mg")), Some("Q4H")).map(_.field) == Vector("dose", "frequency"),
+          rule.violations(Some(Dose(1, "g")), Some("Q6H PRN")).isEmpty,
+          different._2.exists(s => s.dose == "1000 mg" && s.frequency == "q5-7h PRN" && s.rule.maxDailyMg.contains(BigDecimal(4500))))
+    },
+    test("a leaflet cannot supply another identity, presentation, indication or ambiguous/qualified administration") {
+      val stale = Vector(aspirin.copy(din = "02150328"), aspirin.copy(drugCode = 1), aspirin.copy(brandName = "ASPIRIN"),
+        aspirin.copy(ingredients = Vector("ACETYLSALICYLIC ACID 325 MG")), aspirin.copy(ingredientNames = Vector("other")),
+        aspirin.copy(strength = Some("325 mg")), aspirin.copy(forms = Vector("CAPSULE")), aspirin.copy(routes = Vector("RECTAL")))
+      val changed = Vector(Vector(pain), Vector(leaflet.replace("500mg", "325mg"), pain),
+        Vector(leaflet, "PATIENT MEDICATION INFORMATION\nASPIRIN Regular Strength", pain),
+        Vector(leaflet, pain.replace(">=18", ">=12")), Vector(leaflet, pain.replace("Pain And Fever", "Migraine")),
+        Vector(leaflet, pain.replace("Usual dose:", "Other dose:")), Vector(leaflet, pain.replace("as necessary, ", "")),
+        Vector(leaflet, pain.replace("8 tablets daily", "8 tablets daily unless otherwise directed")),
+        Vector(leaflet, pain.replace("Dose for Migraine and Associated Symptoms", "Other instructions")),
+        Vector(leaflet, pain, pain.replace("4 to 6", "6 to 8")), Vector(leaflet, pain, pain.replace("1 or 2", "ask about")))
+      for
+        wrong <- read(Seq(leaflet, pain))(file =>
+          stale.map(p => MonographRegimen.inspect(file, p, "198471")._2) :+ MonographRegimen.inspect(file, aspirin, "123")._2)
+        ambiguous <- ZIO.foreach(changed)(pages => read(pages)(MonographRegimen.inspect(_, aspirin, "198471")._2))
+      yield assertTrue(wrong.forall(_.isEmpty), ambiguous.forall(_.isEmpty))
     },
     test("extracts the explicit written amount and retains the interval, PRN, limits and age group") {
       val source = group + "10 mg tablet: 10 mg once daily.\n" + explicit

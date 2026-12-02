@@ -19,9 +19,21 @@ object MonographDosage:
     * and after that section. A visitor can stop text extraction once it has enough pages.
     */
   private[lab] def readSection(path: Path)(visit: (Int, Vector[String]) => Boolean): Option[Int] =
+    var found = Option.empty[Int]
+    readPages(path) { (page, lines) =>
+      val start = if found.nonEmpty then 0 else if lines.exists(contents.matches) then -1 else lines.indexWhere(heading.matches)
+      if start < 0 then true
+      else
+        val body = if found.nonEmpty then lines else lines.drop(start + 1)
+        if found.isEmpty then found = Some(page)
+        val end = body.indexWhere(nextSection.matches)
+        visit(page, if end >= 0 then body.take(end) else body) && end < 0
+    }
+    found
+
+  private[lab] def readPages(path: Path)(visit: (Int, Vector[String]) => Boolean): Unit =
     Using.resource(Loader.loadPDF(path.toFile)) { pdf =>
       val text = new StringWriter()
-      var found = Option.empty[Int]
       var scanning = true
       val stripper = new PDFTextStripper():
         override def processPage(page: PDPage): Unit =
@@ -29,13 +41,6 @@ object MonographDosage:
             text.getBuffer.setLength(0)
             super.processPage(page)
             val lines = text.toString.replace('\u00a0', ' ').linesIterator.map(_.trim).toVector
-            val start = if found.nonEmpty then 0 else if lines.exists(contents.matches) then -1 else lines.indexWhere(heading.matches)
-            if start >= 0 then
-              val body = if found.nonEmpty then lines else lines.drop(start + 1)
-              if found.isEmpty then found = Some(getCurrentPageNo)
-              val sectionEnd = body.indexWhere(nextSection.matches)
-              val sectionLines = if sectionEnd >= 0 then body.take(sectionEnd) else body
-              scanning = visit(getCurrentPageNo, sectionLines) && sectionEnd < 0
+            scanning = visit(getCurrentPageNo, lines)
       stripper.writeText(pdf, text)
-      found
     }

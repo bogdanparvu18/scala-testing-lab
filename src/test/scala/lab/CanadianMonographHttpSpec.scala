@@ -18,7 +18,8 @@ object CanadianMonographHttpSpec extends ZIOSpecDefault:
   private val din = "00000042"
   private val query = s"release=$release&rxcui=$rxcui"
   private val confirmed = s"$query&din=$din"
-  private val product = CanadianProduct(din,17,"Synthetic Tablet",Vector("Ingredient"),Vector("Tablet"),Vector("Oral"))
+  private val product = CanadianProduct(din,17,"Synthetic Tablet",Vector("CANADIAN NAME 20 MG"),Vector("Tablet"),Vector("Oral"),
+    ingredientNames = Vector("Example"))
   private val items = CanadianProductCandidates(release,rxcui,"synthetic branded tablet",Vector(product))
   private val client = HttpClient.newHttpClient()
   private def candidates(version: String, code: String): Task[CanadianProductCandidates] =
@@ -84,6 +85,7 @@ object CanadianMonographHttpSpec extends ZIOSpecDefault:
           service = new CanadianMonographAccess((_,_) => ZIO.succeed(presentations),
             (_,_) => ZIO.some(document), (_,_) => ZIO.some(document))
           port <- start(service)
+          preview <- request(port, s"/monograph-preview?$confirmed")
           response <- request(port, s"/monograph?$confirmed", post = true)
           result <- ZIO.fromEither(body(response).fromJson[MonographResult]).orDieWith(new RuntimeException(_))
           different <- request(port, s"/monograph?$query&din=$otherDin", post = true)
@@ -95,13 +97,37 @@ object CanadianMonographHttpSpec extends ZIOSpecDefault:
           partial <- postCheck(port, payload.copy(dose = None).toJson)
           checks <- ZIO.foreach(Vector(accepted, rejected, missing, partial))(r =>
             ZIO.fromEither(body(r).fromJson[MonographValidation]).orDieWith(new RuntimeException(_)))
-        yield assertTrue(response.statusCode == 200, result.dosagePage.contains(1),
+        yield assertTrue(preview.statusCode == 200, body(preview).fromJson[MonographResult] == Right(result),
+          response.statusCode == 200, result.dosagePage.contains(1),
           result.regimenSuggestions.exists(s => s.page == 1 && s.dose.contains("40") && s.frequency.nonEmpty &&
             s.context.contains("Adults") && s.evidence.contains("240 mg per day")),
           unmatched.dosagePage.contains(1), unmatched.regimenSuggestions.isEmpty,
           unmatched.pdfPath.exists(_.contains(otherDin)), unmatched.sha256.contains(document.sha256),
           checks.map(_.status) == Vector("valid","invalid","unverified","valid"), checks.head.page.contains(1),
           checks(1).issues.map(_.field).toSet == Set("dose","frequency"), checks(2).issues.exists(_.field == "source"))
+      }
+    },
+    test("regimen preview only reads eligible cached DINs and requires an explicit local editor GET") {
+      ZIO.scoped {
+        val fetches = new AtomicInteger()
+        val reads = new AtomicInteger()
+        val service = new CanadianMonographAccess(candidates,
+          (_,_) => ZIO.succeed { fetches.incrementAndGet(); None },
+          (code,d) => ZIO.attempt { require(code == product.drugCode && d == din); reads.incrementAndGet(); None })
+        for
+          port <- start(service)
+          path = s"/monograph-preview?$confirmed"
+          cold <- request(port, path)
+          wrongDin <- request(port, s"/monograph-preview?$query&din=00009999")
+          missingDin <- request(port, s"/monograph-preview?$query")
+          wrongMethod <- request(port, path, post = true)
+          noMarker <- request(port, path, editor = false)
+          browser <- request(port, path, browser = true)
+          forwarded <- forwardedStatus(port, path)
+        yield assertTrue(cold.statusCode == 200, body(cold).fromJson[MonographResult] == Right(MonographResult("unavailable")),
+          wrongDin.statusCode == 409, missingDin.statusCode == 400, wrongMethod.statusCode == 405,
+          noMarker.statusCode == 403, browser.statusCode == 403, forwarded.contains("403"),
+          fetches.get == 0, reads.get == 1)
       }
     },
     test("candidate list, explicit confirmation, offline PDF preview and release validation") {
@@ -122,15 +148,17 @@ object CanadianMonographHttpSpec extends ZIOSpecDefault:
           port <- start(service)
           listed <- request(port,s"/canadian-products?$query")
           invalidRelease <- request(port,s"/canadian-products?release=2098-01-01&rxcui=$rxcui")
+          preview <- request(port,s"/monograph-preview?$confirmed")
           downloaded <- request(port,s"/monograph?$confirmed",post=true)
           result <- ZIO.fromEither(body(downloaded).fromJson[MonographResult]).orDieWith(new RuntimeException(_))
           shown <- request(port,result.pdfPath.getOrElse("/missing"))
         yield assertTrue(body(listed).fromJson[CanadianProductCandidates] == Right(items),
-          invalidRelease.statusCode == 404, result.status == "available", result.sha256.contains(document.sha256),
+          invalidRelease.statusCode == 404, preview.statusCode == 200, body(preview).fromJson[MonographResult] == Right(result),
+          result.status == "available", result.sha256.contains(document.sha256),
           result.revision == document.revision, result.sourceUrl.contains(document.url), result.regimenSuggestions.isEmpty,
           !body(downloaded).contains(file.toString),
           shown.statusCode == 200, shown.headers.firstValue("Content-Type").orElse("") == "application/pdf",
-          shown.body.sameElements(bytes), fetches.get == 1, views.get == 1)
+          shown.body.sameElements(bytes), fetches.get == 1, views.get == 2)
       }
     },
     test("ineligible DIN, browser posts, wrong method and malformed identifiers never download") {

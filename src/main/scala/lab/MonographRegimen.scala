@@ -36,7 +36,14 @@ private[lab] object MonographRegimen:
     "CAPSULE" -> Set("capsule"), "CAPSULE (IMMEDIATE-RELEASE)" -> Set("capsule")
   )
 
-  def inspect(path: Path, product: CanadianProduct): (Option[Int], Vector[RegimenSuggestion]) =
+  def inspect(path: Path, product: CanadianProduct, rxcui: String = ""): (Option[Int], Vector[RegimenSuggestion]) =
+    AspirinPatientLeaflet.tabletStrengthMg(rxcui, product) match
+      case Some(tabletMg) =>
+        val suggestion = AspirinPatientLeaflet.inspect(path, tabletMg)
+        (suggestion.map(_.page).orElse(MonographDosage.page(path)), suggestion.toVector)
+      case None => inspectProfessional(path, product)
+
+  private def inspectProfessional(path: Path, product: CanadianProduct): (Option[Int], Vector[RegimenSuggestion]) =
     val matchProduct = for
       case Vector(ingredient(name, amount, u)) <- Option(product.ingredients)
       strength <- ProductStrength.parse(s"$amount $u")

@@ -59,24 +59,24 @@ final class CanadianMonographAccess(
   private def selectedDocument(release: String, rxcui: String, din: String,
       cacheOnly: Boolean): Task[Option[(CanadianProduct, CachedMonograph)]] =
     candidates(release,rxcui).flatMap { response =>
-      response.items.find(_.din == din) match
-        case None => ZIO.fail(ProductSearchFailure(409,"DIN_NOT_ELIGIBLE","This DIN is not a candidate for the selected RxNorm product. Select it again."))
-        case Some(product) =>
+      response.items.filter(_.din == din) match
+        case Vector(product) if response.release == release && response.rxcui == rxcui =>
           val obtain = if cacheOnly then cached else download
           obtain(product.drugCode,product.din).map(_.map(pdf => product -> pdf)).mapError(_ =>
             ProductSearchFailure(502,"MONOGRAPH_UNAVAILABLE","The official monograph could not be retrieved or verified. Please retry."))
+        case _ => ZIO.fail(ProductSearchFailure(409,"DIN_NOT_ELIGIBLE","This DIN is not a candidate for the selected RxNorm product. Select it again."))
     }
 
   def document(release: String, rxcui: String, din: String, cacheOnly: Boolean): Task[Option[CachedMonograph]] =
     selectedDocument(release, rxcui, din, cacheOnly).map(_.map(_._2))
 
-  def confirm(release: String, rxcui: String, din: String): Task[MonographResult] =
-    selectedDocument(release,rxcui,din,cacheOnly = false).flatMap {
+  def confirm(release: String, rxcui: String, din: String, cacheOnly: Boolean = false): Task[MonographResult] =
+    selectedDocument(release,rxcui,din,cacheOnly).flatMap {
       case None => ZIO.succeed(MonographResult("unavailable"))
       case Some((product, pdf)) =>
         val token = HexFormat.of().formatHex(signature(release,rxcui,din,pdf.sha256))
         val localPath=s"/monograph.pdf?release=$release&rxcui=$rxcui&din=$din&sha256=${pdf.sha256}&token=$token"
-        ZIO.attemptBlocking(MonographRegimen.inspect(pdf.path, product))
+        ZIO.attemptBlocking(orderValidation.inspect(pdf, product, rxcui))
           .orElse(ZIO.attemptBlocking(MonographDosage.page(pdf.path)).orElseSucceed(None)
             .map(page => page -> Vector.empty[RegimenSuggestion]))
           .map { (page, suggestions) =>

@@ -18,12 +18,12 @@ final class MonographOrderValidation(
   // Recheck the current DIN and cached PDF checksum on every request; parsed text
   // is reusable only for that same checksum and full Canadian presentation.
   private val passages = scala.collection.mutable.LinkedHashMap.empty[
-    (CanadianProduct, String), (Option[Int], Vector[RegimenSuggestion])]
+    (String, CanadianProduct, String), (Option[Int], Vector[RegimenSuggestion])]
 
-  private def inspect(pdf: CachedMonograph, product: CanadianProduct): (Option[Int], Vector[RegimenSuggestion]) =
-    val key = product -> pdf.sha256
+  private[lab] def inspect(pdf: CachedMonograph, product: CanadianProduct, rxcui: String): (Option[Int], Vector[RegimenSuggestion]) =
+    val key = (rxcui, product, pdf.sha256)
     passages.synchronized(passages.get(key)).getOrElse {
-      val parsed = MonographRegimen.inspect(pdf.path, product)
+      val parsed = MonographRegimen.inspect(pdf.path, product, rxcui)
       passages.synchronized {
         if passages.size >= 64 then passages.remove(passages.head._1)
         passages.update(key, parsed)
@@ -44,7 +44,7 @@ final class MonographOrderValidation(
               ZIO.succeed(unavailable(s"The current PDF for DIN $din differs from the saved revision. Reopen the monograph to review the revision."))
             case Some(pdf) =>
               ZIO.attemptBlocking {
-                val (page, suggestions) = inspect(pdf, product)
+                val (page, suggestions) = inspect(pdf, product, rxcui)
                 suggestions match
                   case Vector(instruction) =>
                     val issues = instruction.rule.violations(dose, frequency)

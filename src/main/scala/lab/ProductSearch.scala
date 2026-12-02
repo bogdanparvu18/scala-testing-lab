@@ -120,7 +120,7 @@ object ProductSearchService:
         val previewRequest=monographs.nonEmpty && path == "/monograph.pdf" && exchange.getRequestMethod == "GET"
         if !localClient && !previewRequest then
           error(exchange,ProductSearchFailure(403,"LOCAL_CLIENT_REQUIRED","Only local editor clients are supported."))
-        else if path != "/products" && !(monographs.nonEmpty && Set("/canadian-products","/monograph","/monograph.pdf","/validate-regimen").contains(path)) then
+        else if path != "/products" && !(monographs.nonEmpty && Set("/canadian-products","/monograph","/monograph-preview","/monograph.pdf","/validate-regimen").contains(path)) then
           error(exchange,ProductSearchFailure(404,"NOT_FOUND","Unknown endpoint."))
         else
           val method = if path == "/monograph" || path == "/validate-regimen" then "POST" else "GET"
@@ -131,7 +131,7 @@ object ProductSearchService:
             complete(exchange,searchUnavailable)(ZIO.fromEither(ProductSearchQuery.parse(raw)).flatMap(lookup)) {
               response => respond(exchange,200,response.toJson)
             }
-          else if method == "POST" && exchange.getRequestHeaders.getFirst("X-Aurora-Client") != "vscode" then
+          else if (method == "POST" || path == "/monograph-preview") && exchange.getRequestHeaders.getFirst("X-Aurora-Client") != "vscode" then
             error(exchange,ProductSearchFailure(403,"LOCAL_CLIENT_REQUIRED","This endpoint requires an explicit local editor request."))
           else
             try documents.execute(() => handleCanadian(exchange,path,raw,monographs.get,localClient))
@@ -157,8 +157,8 @@ object ProductSearchService:
         complete(exchange,canadianUnavailable)(service.candidates(query.release,query.rxcui)) {
           result => respond(exchange,200,result.toJson)
         }
-      case Right(query) if path == "/monograph" =>
-        complete(exchange,canadianUnavailable)(service.confirm(query.release,query.rxcui,query.din.get)) {
+      case Right(query) if path == "/monograph" || path == "/monograph-preview" =>
+        complete(exchange,canadianUnavailable)(service.confirm(query.release,query.rxcui,query.din.get,cacheOnly = path == "/monograph-preview")) {
           result => respond(exchange,200,result.toJson)
         }
       case Right(query) =>

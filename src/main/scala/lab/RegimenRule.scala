@@ -9,12 +9,14 @@ final case class RegimenViolation(field: String, message: String) derives JsonCo
 /** Inclusive constraints read from a single verified dosage paragraph, in mg and hours. */
 final case class RegimenRule(version: Int, minDoseMg: BigDecimal, maxDoseMg: BigDecimal,
     minHours: Int, maxHours: Int, asNeeded: Boolean, maxSingleMg: Option[BigDecimal],
-    maxDailyMg: Option[BigDecimal]) derives JsonCodec:
+    maxDailyMg: Option[BigDecimal], allowedDosesMg: Option[Vector[BigDecimal]] = None) derives JsonCodec:
 
   private def number(mg: BigDecimal): String = mg.bigDecimal.stripTrailingZeros.toPlainString
   private def doseText =
-    if minDoseMg == maxDoseMg then s"${number(minDoseMg)} mg"
-    else s"${number(minDoseMg)}–${number(maxDoseMg)} mg"
+    allowedDosesMg match
+      case Some(values) => values.map(n => s"${number(n)} mg").mkString(" or ")
+      case None if minDoseMg == maxDoseMg => s"${number(minDoseMg)} mg"
+      case None => s"${number(minDoseMg)}–${number(maxDoseMg)} mg"
   private def frequencyText =
     val hours = if minHours == maxHours then minHours.toString else s"$minHours–$maxHours"
     s"every $hours hours" + (if asNeeded then " as needed (PRN)" else " on a regular schedule")
@@ -31,7 +33,8 @@ final case class RegimenRule(version: Int, minDoseMg: BigDecimal, maxDoseMg: Big
         case _ => None
     }
     def doseAllowed(mg: BigDecimal) =
-      mg >= minDoseMg && mg <= maxDoseMg && maxSingleMg.forall(mg <= _) && maxDailyMg.forall(mg <= _)
+      mg >= minDoseMg && mg <= maxDoseMg && maxSingleMg.forall(mg <= _) && maxDailyMg.forall(mg <= _) &&
+        allowedDosesMg.forall(_.contains(mg))
     if dose.isDefined && !mass.exists(doseAllowed) then
       val single = maxSingleMg.fold("")(n => s" Maximum per dose: ${number(n)} mg.")
       val daily = maxDailyMg.fold("")(n => s" Maximum per 24 hours: ${number(n)} mg.")
