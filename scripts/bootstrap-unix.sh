@@ -891,10 +891,11 @@ for (const name of ['valid', 'invalid']) {
 JS
 node "$SCALA/scripts/probe-editor.mjs" lsp "$LANGIUM/packages/extension/out/language/main.cjs" "$SMOKE/valid.clinical"
 [ "$(sql 'SELECT 1;')" = 1 ] || { echo 'Final PostgreSQL health check failed.' >&2; exit 1; }
-node - "$RUNTIME" "$SCALA" "$LANGIUM" "$JAVA_HOME" "$NODE_HOME" "$HEALTH" <<'JS'
+node - "$RUNTIME" "$SCALA" "$LANGIUM" "$JAVA_HOME" "$NODE_HOME" "$HEALTH" "$STARTUP_TIMEOUT" "$SBT" <<'JS'
 const fs = require('node:fs');
-const {execFileSync} = require('node:child_process');
-const [runtime, scala, langium, javaHome, nodeHome, health] = process.argv.slice(2);
+const {execFileSync, spawn} = require('node:child_process');
+const net = require('node:net');
+const [runtime, scala, langium, javaHome, nodeHome, health, startupTimeout, launcher] = process.argv.slice(2);
 function writeSettings(file, value) {
     const text = JSON.stringify(value, null, 2);
     if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === text) return;
@@ -918,15 +919,99 @@ Object.assign(settings, {
     'clinicalDsl.rxnorm.timeoutSeconds': 300
 });
 writeSettings(settingsFile, settings);
-const autocomplete = execFileSync(process.execPath,
-    [scala + '/scripts/probe-editor.mjs', 'autocomplete', settingsFile], {encoding:'utf8'}).trim();
-console.log('RxNorm autocomplete: ' + autocomplete + '. See ' + scala + '/PRODUCT-AUTOCOMPLETE.md for the editor service.');
+async function ensureProductSearch() {
+    const probe = () => execFileSync(process.execPath,
+        [scala + '/scripts/probe-editor.mjs', 'autocomplete', settingsFile], {encoding:'utf8', timeout:5000}).trim();
+    const initial = probe();
+    if (initial === 'disabled') return initial;
+    if (!['ready', 'unavailable'].includes(initial)) throw Error('RxNorm autocomplete probe returned ' + initial + '. No service was started.');
+    const url = new URL(settings['clinicalDsl.rxnorm.searchUrl'] || 'http://127.0.0.1:8765');
+    if (url.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(url.hostname) || url.username || url.password) {
+        throw Error('RxNorm autocomplete requires an HTTP loopback searchUrl. No service was started.');
+    }
+    const port = Number(url.port || 80);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid autocomplete port.');
+    const stateFile = runtime + '/state/product-search.json';
+    const stdout = runtime + '/state/product-search.stdout.log';
+    const stderr = runtime + '/state/product-search.stderr.log';
+    const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    const config = JSON.stringify([scala, javaHome, launcher, url.origin, settings['clinicalDsl.rxnorm.release'],
+        process.env.PGHOST, process.env.PGPORT, process.env.PGDATABASE, process.env.PGUSER]);
+    function processStart(pid) {
+        try {
+            const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
+            return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+        } catch (error) { if (error.code === 'ENOENT' || error.code === 'ESRCH') return undefined; throw error; }
+    }
+    function running(record) {
+        if (!record || record.boot !== boot || !Number.isInteger(record.pid) || record.pid <= 1) return false;
+        const start = processStart(record.pid);
+        if (start !== undefined && start !== record.start) return false;
+        // A forked server may still occupy its detached group after sbt exits.
+        try { process.kill(-record.pid, 0); return true; }
+        catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+    }
+    function listening(host) {
+        return new Promise((resolve, reject) => {
+            const socket = net.createConnection({host, port});
+            const finish = (error, value) => { socket.destroy(); error ? reject(error) : resolve(value); };
+            socket.once('connect', () => finish(null, true));
+            socket.once('error', error => error.code === 'ECONNREFUSED' ? finish(null, false) : finish(error));
+            socket.setTimeout(2000, () => finish(Error('Cannot determine whether the autocomplete port is occupied.')));
+        });
+    }
+    let record = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : undefined;
+    if (record !== undefined && (!record || record.schemaVersion !== 1 || !Number.isInteger(record.pid) || record.pid <= 1 ||
+        typeof record.start !== 'string' || !/^[0-9]+$/.test(record.start) || typeof record.boot !== 'string' || !record.boot ||
+        typeof record.config !== 'string')) throw Error('Invalid product-search process record: ' + stateFile);
+    if (running(record) && record.config !== config) {
+        throw Error('A managed product-search service is still running with different settings. Stop it before selecting another configuration.');
+    }
+    if (initial === 'ready') {
+        console.log('Reusing RxNorm product-search service at ' + url.origin);
+        return initial;
+    }
+    if (!running(record)) {
+        if (await listening('127.0.0.1') || (url.hostname === 'localhost' && await listening('::1'))) {
+            throw Error('Autocomplete port ' + port + ' is occupied but /products is not ready. No process was replaced.');
+        }
+        const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW;
+        const out = fs.openSync(stdout, flags, 0o600);
+        let err;
+        let child;
+        try {
+            err = fs.openSync(stderr, flags, 0o600);
+            child = spawn(javaHome + '/bin/java', ['-Xmx2G', '-Dsbt.supershell=false', '-Dsbt.log.noformat=true',
+                '-Dsbt.server.autostart=false', '-jar', launcher, 'run serve-products ' + port],
+                {cwd:scala, detached:true, stdio:['ignore', out, err]});
+            await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+            child.unref();
+            const start = processStart(child.pid);
+            if (!start) throw Error('Product-search process exited before its start could be recorded. Inspect ' + stderr);
+            record = {schemaVersion:1, pid:child.pid, start, boot, config};
+            writeSettings(stateFile, record);
+        } finally { fs.closeSync(out); if (err !== undefined) fs.closeSync(err); }
+        console.log('Starting RxNorm product-search service at ' + url.origin + '; logs: ' + stdout + ' and ' + stderr);
+    } else {
+        console.log('Waiting for the existing product-search process; no duplicate was started.');
+    }
+    const deadline = Date.now() + Number(startupTimeout) * 1000;
+    while (Date.now() < deadline) {
+        if (!running(record)) throw Error('Product-search process exited before readiness. Inspect ' + stderr);
+        if (probe() === 'ready') return 'ready';
+        await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    throw Error('Product-search startup timed out. The process was preserved; retry reuses it. Inspect ' + stdout + ' and ' + stderr);
+}
+ensureProductSearch().then(autocomplete => {
+console.log('RxNorm autocomplete: ' + autocomplete);
 const head = cwd => execFileSync('git', ['rev-parse', 'HEAD'], {cwd,encoding:'utf8'}).trim();
 fs.writeFileSync(health, JSON.stringify({status:'runtime-checks-passed', checkedAt:new Date().toISOString(),
     databaseMode:'docker-linux-runtime', scalaHead:head(scala), langiumHead:head(langium),
     monographCache:scala + '/data/monographs',
     autocomplete, postgres:'authenticated-query-pass', rxnorm:'provenance-pass', dpd:'catalog-import-pass', scala:'incremental-compile-test-pass',
     langium:'generate-build-pass', clinicalValid:'pass', clinicalInvalid:'pass', languageServer:'initialize-diagnostics-pass'}, null, 2));
+}).catch(error => { console.error(error.message); process.exitCode = 1; });
 JS
 node "$SCALA/scripts/finish-smoke.mjs" "$SMOKE"
 printf 'Linux runtime checks passed. Health Canada DPD archive: %s\nHealth Canada monograph cache: %s\nDemo: %s\nHealth: %s\n' "$SCALA/data/allfiles.zip" "$SCALA/data/monographs" "$DEMO" "$HEALTH"
