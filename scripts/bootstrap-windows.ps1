@@ -2474,7 +2474,7 @@ function Ensure-ProductSearch([string]$SettingsFile) {
     $probe = Join-Path $Scala 'scripts\probe-editor.mjs'
     $status = Run { & $selectedTools.Node.path $probe autocomplete $SettingsFile }
     if ($status -eq 'disabled') { return $status }
-    if ($status -notin @('ready', 'unavailable')) { throw "RxNorm autocomplete endpoint failed verification: $status." }
+    if ($status -notin @('ready', 'unavailable')) { throw "RxNorm autocomplete failed verification using ${SettingsFile}: $status" }
     $configuration = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
     $address = if ($configuration.'clinicalDsl.rxnorm.searchUrl') { [string]$configuration.'clinicalDsl.rxnorm.searchUrl' } else { 'http://127.0.0.1:8765' }
     $endpoint = [uri]$address
@@ -2508,7 +2508,7 @@ function Ensure-ProductSearch([string]$SettingsFile) {
         if (-not $process) {
             $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
             if (@($listeners | Where-Object { $_.Port -eq $endpoint.Port }).Count) {
-                throw "Port $($endpoint.Port) is occupied, but the RxNorm product search did not pass verification. Existing processes were preserved."
+                throw "Port $($endpoint.Port) is occupied, but /default-product did not respond. Check the listener and the Scala service logs: $stdout and $stderr."
             }
             $arguments = @('-Xmx2G', '-Dsbt.supershell=false', '-Dsbt.log.noformat=true', '-Dsbt.server.autostart=false', '-jar', $Launcher, "run serve-products $($endpoint.Port)")
             $argumentLine = (@($arguments | ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' ')
@@ -2526,7 +2526,7 @@ function Ensure-ProductSearch([string]$SettingsFile) {
             if ($process.HasExited) { throw "RxNorm product search exited before readiness (exit $($process.ExitCode)). Inspect $stdout and $stderr." }
             $status = Run { & $selectedTools.Node.path $probe autocomplete $SettingsFile }
             if ($status -eq 'ready') { return 'ready' }
-            if ($status -ne 'unavailable') { throw "RxNorm autocomplete endpoint failed verification: $status. Inspect $stdout and $stderr." }
+            if ($status -ne 'unavailable') { throw "RxNorm autocomplete failed verification at ${address}: $status Inspect $stdout and $stderr." }
             Start-Sleep -Seconds 1
         } while ((Get-Date) -lt $deadline)
         throw "RxNorm product search did not become ready within $StartupTimeoutSeconds seconds. PID $($process.Id) was preserved; another bootstrap will reuse this pending launch. Inspect $stdout and $stderr."
