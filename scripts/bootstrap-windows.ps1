@@ -2470,6 +2470,69 @@ function Invoke-Sbt([string[]]$Commands) {
     } finally { $process.Dispose() }
 }
 
+function Ensure-ProductSearch([string]$SettingsFile) {
+    $probe = Join-Path $Scala 'scripts\probe-editor.mjs'
+    $status = Run { & $selectedTools.Node.path $probe autocomplete $SettingsFile }
+    if ($status -eq 'disabled') { return $status }
+    if ($status -notin @('ready', 'unavailable')) { throw "RxNorm autocomplete endpoint failed verification: $status." }
+    $configuration = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
+    $address = if ($configuration.'clinicalDsl.rxnorm.searchUrl') { [string]$configuration.'clinicalDsl.rxnorm.searchUrl' } else { 'http://127.0.0.1:8765' }
+    $endpoint = [uri]$address
+    if ($endpoint.Port -lt 1) { throw 'RxNorm autocomplete requires a valid loopback port.' }
+    $identity = ConvertTo-Json -Compress -InputObject @($Scala, $Java, $Launcher, $endpoint.GetLeftPart([UriPartial]::Authority), $configuration.'clinicalDsl.rxnorm.release', $PgHost, [string]$Port, $Database, $DbUser)
+    $recordFile = Join-Path $State 'product-search.json'
+    $stdout = Join-Path $State 'product-search.stdout.log'
+    $stderr = Join-Path $State 'product-search.stderr.log'
+    $process = $null
+    try {
+        # Track a pending launch as well as a listening server, so a slow start
+        # followed by another bootstrap cannot spawn a second JVM for this root.
+        if (Test-Path -LiteralPath $recordFile) {
+            $record = Get-Content -LiteralPath $recordFile -Raw | ConvertFrom-Json
+            if ($record.schemaVersion -ne 1 -or $record.pid -lt 1 -or -not $record.startTicks) {
+                throw "Invalid RxNorm process record: $recordFile. Inspect the existing service before retrying."
+            }
+            $candidate = Get-Process -Id $record.pid -ErrorAction SilentlyContinue
+            if ($candidate) {
+                if ($candidate.StartTime.ToUniversalTime().Ticks.ToString() -ceq $record.startTicks) { $process = $candidate }
+                else { $candidate.Dispose() }
+            }
+            if ($process -and $record.configuration -cne $identity) {
+                throw "The recorded RxNorm service uses another configuration. Inspect PID $($process.Id) before changing the endpoint or database."
+            }
+        }
+        if ($status -eq 'ready') {
+            Write-Host "Reusing RxNorm product search at $address."
+            return 'ready'
+        }
+        if (-not $process) {
+            $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+            if (@($listeners | Where-Object { $_.Port -eq $endpoint.Port }).Count) {
+                throw "Port $($endpoint.Port) is occupied, but the RxNorm product search did not pass verification. Existing processes were preserved."
+            }
+            $arguments = @('-Xmx2G', '-Dsbt.supershell=false', '-Dsbt.log.noformat=true', '-Dsbt.server.autostart=false', '-jar', $Launcher, "run serve-products $($endpoint.Port)")
+            $argumentLine = (@($arguments | ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' ')
+            Write-Host "Starting RxNorm product search at $address. Logs: $stdout and $stderr"
+            # A separate Windows process survives this bootstrap console. Only
+            # its environment receives the current database credentials.
+            $process = Start-Process -FilePath $Java -ArgumentList $argumentLine -WorkingDirectory $Scala -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            Save-Json $recordFile @{
+                schemaVersion = 1; pid = $process.Id
+                startTicks = $process.StartTime.ToUniversalTime().Ticks.ToString(); configuration = $identity
+            }
+        } else { Write-Host "Waiting for the existing RxNorm product-search process (PID $($process.Id))." }
+        $deadline = (Get-Date).AddSeconds($StartupTimeoutSeconds)
+        do {
+            if ($process.HasExited) { throw "RxNorm product search exited before readiness (exit $($process.ExitCode)). Inspect $stdout and $stderr." }
+            $status = Run { & $selectedTools.Node.path $probe autocomplete $SettingsFile }
+            if ($status -eq 'ready') { return 'ready' }
+            if ($status -ne 'unavailable') { throw "RxNorm autocomplete endpoint failed verification: $status. Inspect $stdout and $stderr." }
+            Start-Sleep -Seconds 1
+        } while ((Get-Date) -lt $deadline)
+        throw "RxNorm product search did not become ready within $StartupTimeoutSeconds seconds. PID $($process.Id) was preserved; another bootstrap will reuse this pending launch. Inspect $stdout and $stderr."
+    } finally { if ($process) { $process.Dispose() } }
+}
+
 if ($Help) {
     Write-Host 'Usage: .\bootstrap-windows.ps1 [-Root directory] [-ScalaRepoPath path] [-LangiumRepoPath path] [-SetupPath path] [-Port port] [-PgHost host] [-Database name] [-DbUser user] [-PsqlPath path] [-PgServiceName name] [--Docker] [-ContainerName name] [-VolumeName name] [-NoEditor] [-StartupTimeoutSeconds 180] [-ScalaBranch main] [-LangiumBranch main]'
     Write-Host 'Default folder: AuroraMedicationLab beside this script. Pass -Root to select a different local folder. Docker starts only with --Docker (also accepts -Docker / -UseDocker).'
@@ -2817,7 +2880,7 @@ $requiredSettings = @{
 }
 foreach ($key in $requiredSettings.Keys) { $settings[$key] = $requiredSettings[$key] }
 Save-Json $settingsFile $settings
-$autocomplete = Run { node.exe "$Scala\scripts\probe-editor.mjs" autocomplete $settingsFile }
+$autocomplete = Ensure-ProductSearch $settingsFile
 # open the demo in the editor
 if (-not $NoEditor) { Run { code.cmd --new-window --user-data-dir $Profile "--extensionDevelopmentPath=$Langium\packages\extension" $Langium $Demo } }
 Save-Json $HealthFile @{
@@ -2837,7 +2900,7 @@ Write-Host "Health Canada archive: $Scala\data\allfiles.zip"
 Write-Host "Health Canada monograph cache: $Scala\data\monographs"
 Write-Host "Demo: $Demo"
 Write-Host "Health report: $HealthFile"
-Write-Host 'sbt/npm are completed build commands, not background services. The editor owns its Node language server.'
+Write-Host 'RxNorm product search stays running for editor autocomplete when enabled. The editor owns its Node language server.'
 if (-not $NoEditor) { Write-Host 'VS Code launch requested; editor-extension activation is not asserted by this headless check.' }
 Write-Host 'Change strength 325 mg to strength 32500 mg and pause to see PRODUCT_NOT_FOUND.'
 } catch {
