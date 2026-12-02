@@ -130,6 +130,22 @@ object CanadianMonographHttpSpec extends ZIOSpecDefault:
           fetches.get == 0, reads.get == 1)
       }
     },
+    test("a duplicate DIN or a mismatched lookup response cannot authorize inspection") {
+      ZIO.scoped {
+        val response = new AtomicReference(items.copy(items = Vector(product, product)))
+        val service = new CanadianMonographAccess((_,_) => ZIO.succeed(response.get()),
+          (_,_) => ZIO.dieMessage("unexpected download"), (_,_) => ZIO.dieMessage("unexpected cache read"))
+        for
+          port <- start(service)
+          path = s"/monograph-preview?$confirmed"
+          duplicate <- request(port, path)
+          _ <- ZIO.succeed(response.set(items.copy(rxcui = "23456")))
+          wrongProduct <- request(port, path)
+          _ <- ZIO.succeed(response.set(items.copy(release = "2098-11-02")))
+          wrongRelease <- request(port, path)
+        yield assertTrue(duplicate.statusCode == 409, wrongProduct.statusCode == 409, wrongRelease.statusCode == 409)
+      }
+    },
     test("candidate list, explicit confirmation, offline PDF preview and release validation") {
       ZIO.scoped {
         val fetches = new AtomicInteger()
