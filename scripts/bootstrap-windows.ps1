@@ -670,7 +670,7 @@ function Get-ManagedPostgresToolCandidate {
         Assert-PlainPostgresPath $recordPath
         $record = Get-Content -LiteralPath $recordPath -Raw -ErrorAction Stop | ConvertFrom-Json
         $expected = [IO.Path]::GetFullPath((Join-Path $directory 'distribution'))
-        if ($record.schema -ne 1 -or $record.state -cne 'extracted' -or
+        if ($record.schema -ne 1 -or $record.state -cnotin @('extracting', 'extracted') -or
             -not [string]::Equals([string]$record.directory, $expected, [StringComparison]::OrdinalIgnoreCase)) {
             throw "Managed PostgreSQL extraction is incomplete or invalid at '$recordPath'. Repair the preserved files; no duplicate download was attempted."
         }
@@ -681,7 +681,20 @@ function Get-ManagedPostgresToolCandidate {
         Assert-PlainPostgresPath $executable
         if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) { throw "Managed PostgreSQL tool '$executable' is missing. Repair that installation; no replacement was downloaded." }
     }
-    return (Join-Path $bin 'psql.exe')
+    $client = Join-Path $bin 'psql.exe'
+    if (-not $cluster -and $record.state -ceq 'extracting') {
+        # A failed first psql probe can leave complete binaries marked extracting.
+        # Retry the preserved client before accepting that extraction for reuse.
+        $probe = Invoke-ToolVersion $client @('--version')
+        if (-not $probe.ok) {
+            throw "Preserved PostgreSQL client '$client' failed --version: $($probe.text). Repair it and rerun; no files were replaced or database initialized."
+        }
+        Assert-NoExistingPostgresCluster
+        $record.state = 'extracted'
+        Save-Json $recordPath $record
+        Write-Host "Reusing PostgreSQL client: $($probe.text.Trim())"
+    }
+    return $client
 }
 function Get-LocalPostgresClusterEvidence {
     # Search independently of the selected psql version: an older stopped server
