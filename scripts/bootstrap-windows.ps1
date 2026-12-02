@@ -272,6 +272,15 @@ function Get-ToolInventory {
     $names['sbt.cmd'] = 'Sbt'
     $seen = @{}
     $appStores = @($env:ProgramFiles,${env:ProgramFiles(x86)},$env:ProgramW6432) | Where-Object { $_ } | ForEach-Object { Join-Path $_ 'WindowsApps' }
+    # These exact Windows component directories are not tool installation roots.
+    # Do not descend into Defender's protected configuration during a default scan.
+    # Same-named directories elsewhere remain searchable, as do explicit roots.
+    $systemDirectories = @(foreach ($programRoot in @($env:ProgramFiles,${env:ProgramFiles(x86)},$env:ProgramW6432)) {
+        if (-not $programRoot) { continue }
+        foreach ($component in @('Windows Defender', 'Windows Defender Advanced Threat Protection')) {
+            [IO.Path]::GetFullPath((Join-Path $programRoot $component)).TrimEnd('\','/')
+        }
+    })
     $pending = New-Object 'System.Collections.Generic.Stack[object]'
     foreach ($kind in $inventory.Keys) { $script:PortableEvidence[$kind] = New-Object 'System.Collections.Generic.List[string]' }
     foreach ($portable in @(Get-FixedDrivePortableRoots)) { $pending.Push(@{ Path=$portable; SelectFirst=$true }) }
@@ -283,6 +292,21 @@ function Get-ToolInventory {
         if ($seen.ContainsKey($directory)) { continue }
         $seen[$directory] = $true
         try {
+            $normalizedDirectory = [IO.Path]::GetFullPath($directory).TrimEnd('\','/')
+            if ($normalizedDirectory -in $systemDirectories) {
+                $explicitSearch = $false
+                foreach ($configured in $AdditionalSearchPath) {
+                    $boundary = [IO.Path]::GetFullPath($configured).TrimEnd('\','/')
+                    if ($normalizedDirectory -eq $boundary -or $normalizedDirectory.StartsWith($boundary + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+                        $explicitSearch = $true
+                        break
+                    }
+                }
+                if (-not $explicitSearch) {
+                    Write-Verbose "Skipping Windows security component during tool discovery: $directory"
+                    continue
+                }
+            }
             if ($directory -in $appStores -and $directory -notin $AdditionalSearchPath) {
                 foreach ($registered in @(Get-RegisteredToolPackageRoots)) { $pending.Push(@{ Path=$registered; SelectFirst=$false }) }
                 continue
