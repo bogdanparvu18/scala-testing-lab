@@ -11,7 +11,9 @@ object ProductSelector:
     def stop(code: String, message: String, choices: Vector[Candidate] = Vector.empty,
         status: String = "needsClarification"): ProductSelection =
       ProductSelection(status,None,choices,None,Vector(s"$code: $message"))
-    if m.productStrength.isEmpty || m.doseForm.isEmpty then
+    val exactProduct = m.productBinding.exists(b => b.rxcui == initial.rxcui && b.display.contains(initial.display)) &&
+      Set("SCD", "SBD")(initial.tty)
+    if m.productStrength.isEmpty || (m.doseForm.isEmpty && !exactProduct) then
       return stop("PRODUCT_FIELDS_REQUIRED","productStrength and doseForm must both be explicit")
     if m.role == "activeIngredient" then
       return stop("PRODUCT_ROLE_MISMATCH","activeIngredient cannot request a pharmaceutical product",status="invalidRole")
@@ -20,16 +22,24 @@ object ProductSelector:
     if !s.sha256.contains("RXNSAT.RRF") then
       return stop("PRODUCT_INDEX_REQUIRED","import matching RXNSAT.RRF attributes for this release first")
     val strength = ProductStrength.parse(m.productStrength.get).get
-    val forms = Resolver.candidates(m.doseForm.get,s).filter(_.concept.tty == "DF")
-    if forms.isEmpty then return stop("DOSE_FORM_UNKNOWN","no exact imported dose-form name",status="productNotFound")
-    if forms.size > 1 then return stop("DOSE_FORM_AMBIGUOUS","dose form requires explicit selection",forms)
-    val form = forms.head.concept
     val concepts = s.concepts.map(c => c.rxcui -> c).toMap
     def ref(c: RxConcept): ConceptRef = ConceptRef(initial.system,c.rxcui,s.release,c.display,c.tty)
     val outgoing = s.relations.groupBy(_.source).view.mapValues(_.sortBy(r => (r.rela,r.target,r.rui))).toMap
     def edges(id: String, relation: String): Vector[RxRelation] =
       outgoing.getOrElse(id,Vector.empty).filter(_.rela == relation).groupBy(_.target).toVector.sortBy(_._1).map(_._2.head)
     def evidence(r: RxRelation): RelationshipEvidence = RelationshipEvidence(r.source,r.target,r.rela,r.rui)
+    val form = m.doseForm match
+      case Some(text) =>
+        val forms = Resolver.candidates(text,s).filter(_.concept.tty == "DF")
+        if forms.isEmpty then return stop("DOSE_FORM_UNKNOWN","no exact imported dose-form name",status="productNotFound")
+        if forms.size > 1 then return stop("DOSE_FORM_AMBIGUOUS","dose form requires explicit selection",forms)
+        forms.head.concept
+      case None =>
+        // A bound product already identifies its form through RxNorm. Use that
+        // exact relationship; the visible order can carry only the strength.
+        edges(initial.rxcui, "has_dose_form") match
+          case Vector(edge) if concepts.get(edge.target).exists(_.tty == "DF") => ref(concepts(edge.target))
+          case _ => return stop("PRODUCT_EVIDENCE_INCOMPLETE","the selected product has no unique imported dose form")
     val potential = s.concepts.filter { p =>
       initial.tty match
         case "IN" => p.tty == "SCD" && edges(p.rxcui,"consists_of").exists(r =>

@@ -94,6 +94,9 @@ export async function exportDocument({ langiumRoot, input, release }) {
   }
   // Read once, so text and CST positions describe exactly the same source snapshot.
   const sourceText = await readFile(inputPath, 'utf8');
+  if (!language.readProductReference && /^[ \t]*\/\/\s*@rxnorm\b/im.test(sourceText)) {
+    throw new Error('Update the Clinical DSL language to export the configured product.');
+  }
   if (!language.readMonographSource && /^[ \t]*\/\/\s*@monograph\b/im.test(sourceText)) {
     throw new Error('Update the Clinical DSL language to export the selected monograph.');
   }
@@ -137,10 +140,13 @@ export async function exportDocument({ langiumRoot, input, release }) {
     const amount = Number(medication.amount);
     if (!Number.isFinite(amount)) throw new Error(`Medication ${medication.name} has a nonfinite amount.`);
     const productBinding = productBindingFor(medication, release.trim());
+    const reference = language.readProductReference?.(medication);
+    if (reference?.status === 'invalid') throw new Error(reference.message);
     const selection = language.readMonographSource?.(medication);
     if (selection?.status === 'invalid') throw new Error(selection.message);
     const monographSource = selection?.status === 'selected' ? selection.source : undefined;
-    if (monographSource && (monographSource.rxcui !== productBinding?.rxcui || monographSource.release !== release.trim())) {
+    if (monographSource && (monographSource.rxcui !== productBinding?.rxcui || monographSource.release !== release.trim() ||
+        (reference?.status === 'selected' && reference.product.din !== monographSource.din))) {
       throw new Error(`Medication ${medication.name}: select the Canadian monograph for the current RxNorm product and release again.`);
     }
     const position = value => ({

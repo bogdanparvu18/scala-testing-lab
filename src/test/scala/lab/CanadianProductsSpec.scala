@@ -23,7 +23,7 @@ object CanadianProductsSpec extends ZIOSpecDefault:
     test("requires matching component, amount, route, dose form and whole brand tokens") {
       val signature = profile(branded, snapshot).get
       def check(p: Presentation, i: Ingredient) = candidate(signature, aliases, p, Vector(i))
-      assertTrue(check(canadian, drug).exists(_.din == "00001234"),
+      assertTrue(check(canadian, drug).exists(p => p.din == "00001234" && p.strength.contains("500 mg")),
         check(canadian.copy(brandName = "TESTBRANDX"), drug).isEmpty,
         check(canadian.copy(forms = Vector("TABLET (CHEWABLE)")), drug).isEmpty,
         check(canadian.copy(routes = Vector("BUCCAL")), drug).isEmpty,
@@ -39,6 +39,12 @@ object CanadianProductsSpec extends ZIOSpecDefault:
       assertTrue(candidate(signature, aliases, other, Vector(drug)).isDefined,
         candidate(signature, aliases, other, Vector(drug, drug.copy(name = "OTHER"))).isEmpty)
     },
+    test("the exposed strength preserves the Canadian liquid concentration and its denominator") {
+      val liquid = snapshot.copy(attributes = Vector(RxAttribute("21", "1", "RXN_STRENGTH", "32 MG/ML", "A1")))
+      val row = drug.copy(amount = "160", denominator = "5", denominatorUnit = "ML")
+      val signature = profile(generic, liquid).get
+      assertTrue(candidate(signature, aliases, canadian, Vector(row)).flatMap(_.strength).contains("160 mg/5 ml"))
+    },
     test("combination requires a one-to-one match for every component and strength") {
       val second = RxConcept("22", "IN", "Second")
       val combined = snapshot.copy(
@@ -49,7 +55,7 @@ object CanadianProductsSpec extends ZIOSpecDefault:
       val ingredientNames = aliases.updated("22", Set("second"))
       val extra = drug.copy(name = "SECOND", amount = "10")
       def matched(rows: Ingredient*) = candidate(signature, ingredientNames, canadian, rows.toVector)
-      assertTrue(matched(extra, drug).isDefined, matched(drug).isEmpty, matched(drug, extra.copy(amount = "100")).isEmpty,
+      assertTrue(matched(extra, drug).exists(_.strength.isEmpty), matched(drug).isEmpty, matched(drug, extra.copy(amount = "100")).isEmpty,
         matched(drug, drug).isEmpty, matched(drug, extra.copy(name = "UNRELATED")).isEmpty)
     },
     test("missing brand, conflicting strength evidence, salt and unmapped release mechanisms stay unresolved") {

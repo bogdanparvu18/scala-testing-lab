@@ -192,9 +192,9 @@ Sources: [Main.scala](src/main/scala/lab/Main.scala), [Domain.scala](src/main/sc
 | --- | --- |
 | `readInput → raw.fromJson[AstRequest]` | zio-json decodes the file into case classes. Required fields/types must decode; `@jsonNoExtraFields` rejects unknown input keys. Decode errors become `IllegalArgumentException`. |
 | `AstRequest.mentions` | Each `Mention` already contains `originalText` (medication name), `productStrength`, `doseForm`, `dose.amount/unit`, `route`, `frequency`, role, IDs and source location. Scala reads these fields; it does not extract strength from the medication name or reparse the DSL. |
-| `InputValidation.validate` | Accepts schema `1` / policy `exact-v1` for legacy input, or schema `2` / policy `explicit-product-v1` for explicit product bindings. Also checks release labels, nonempty mentions, unique mention/order IDs and nonempty patient/order references. |
+| `InputValidation.validate` | Accepts schema `1` / policy `exact-v1` for legacy input, or schema `2` / policy `explicit-product-v1` for explicit product bindings. Schema `3` / policy `explicit-monograph-v1` adds a DIN and PDF checksum. Also checks release labels, nonempty mentions, unique mention/order IDs and nonempty patient/order references. |
 | Dose and role checks | Positive `BigDecimal` dose; allowed unit, route and frequency; role must be `medication`, `activeIngredient` or `medicationProduct`. These are representation checks, not prescribing-safety checks. |
-| Qualifier checks | A supplied strength must pass `ProductStrength.parse`; a supplied form must be nonblank and at most 200 characters. The requirement to supply both qualifiers is handled later by `ProductSelector.select`. |
+| Qualifier checks | A supplied strength must pass `ProductStrength.parse`. A supplied form must be nonblank and at most 200 characters. Name-based matching requires both. For an exact product binding with canonical display and strength, Scala can read the form from the imported product. |
 | Source checks | URI must match the document; line/character/offset values must agree with its UTF-16 text; range must be ordered; extracted substring must equal `source.text`, which must contain `originalText`. |
 | Integrity boundary | These checks verify internal consistency. Scala does not independently prove that every dose/qualifier field was faithfully extracted from the DSL, or that a patient reference names a real patient. |
 
@@ -808,7 +808,7 @@ The contract includes:
 | `dose` / `route` / `frequency` | Administration information already represented by the grammar. |
 | `patientRef` / `orderId` | Patient and plan context. |
 | `productStrength` / `doseForm` | Optional explicit product qualifiers. |
-| `productBinding` | Explicit product identity. The editor stores the selected display name and RxCUI. The bridge supplies the configured release at export. Older bindings may omit `display`. |
+| `productBinding` | A configured default keeps the exact RxCUI, canonical display and release in a comment above the declaration. The bridge exports all three. Legacy inline selections can use the configured release, and older bindings may omit `display`. |
 
 The JSON is an AST projection. It does not serialize all Langium internals and their object references/cycles.
 
@@ -902,14 +902,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Product resolution failed.' }
 
 The grammar maps the `strength` keyword to `productStrength`: legacy brace syntax uses `productStrength=STRING`, while colon syntax uses `productStrength=UnquotedStrength`. The user writes `strength` in the DSL; AST/JSON/Scala retain `productStrength`. The custom Langium value converter preserves spaces in unquoted strength and multiword dose-form values.
 
-The administered dose remains separate. The strength pair is optional for ingredient resolution, but `productStrength` and `doseForm` must be supplied together when requesting product verification.
+Name-based product matching requires both `productStrength` and `doseForm`. A default bound by exact RxCUI and canonical display can carry `strength` alone. Scala reads its form from the unique imported `has_dose_form` relationship. The administered dose is a separate order field.
 
 ### The product policy
 
 The policy identifier is `single-component-mass-v1`.
 
 1. Resolve the medication name and semantic role first.
-2. Resolve the dose-form text to one exact eligible `DF` concept.
+2. Resolve the supplied dose-form text to one exact eligible `DF` concept. For an exact product binding with a canonical display and strength alone, use its single imported `has_dose_form` target of type `DF`.
 3. Find generic `SCD` candidates for an `IN` seed, or branded `SBD` candidates for a `BN` seed. A directly identified SCD/SBD can also be checked.
 4. Verify `has_dose_form`.
 5. Follow the generic component path to one `SCDC` with one direct `IN` ingredient.
@@ -961,7 +961,7 @@ Plan DemoPlan: for DemoPatient, prescribe aspirin
 show DemoPlan
 ```
 
-This is a syntax example, not a treatment recommendation. `15 mg` is the administered amount; `325 mg` is the product strength. `route` and `frequency` are required. Supply both `strength` and `doseForm`, or omit both.
+In this syntax example, `15 mg` is the administered amount and `325 mg` is the product strength. The unbound name-based lookup uses both `strength` and `doseForm`. A configured product default stores the exact identity separately and can omit the inline form.
 
 In a writable `.clinical` editor:
 
@@ -971,9 +971,9 @@ In a writable `.clinical` editor:
 
 The command is **Clinical DSL: Context Help (?)** in the Command Palette. Its default keybinding is **Shift+/**; on other keyboard layouts, rebind that command in Keyboard Shortcuts. The shortcut consumes the key without inserting `?`: it is editor help, not part of the grammar, saved document, or JSON sent to Scala. A question mark pasted into the source is not automatically removed and can cause a syntax error.
 
-Medication, Plan and `show` accept mixed case; Patient keeps its existing keyword casing and structure. Completion provides local language suggestions and, with `serve-products` running, debounced RxNorm product-prefix suggestions accepted with Tab.
+Medication, Plan and `show` accept mixed case. Patient keeps its existing keyword casing and structure. With `serve-products` running, typing `tyle` on a new line and pressing Tab applies the configured Tylenol default under the first available alias, such as `Med1`. Typing `Medication Morning: tyle` and pressing Tab keeps the alias `Morning`. The editor fills the verified dose, route, frequency and strength and displays **Product Details** beneath the declaration. Configure additional shortcuts with `clinicalDsl.rxnorm.defaultProducts`.
 
-Documents without bindings keep the original JSON contract. Bound documents add `productBinding` and use request schema `2`. The bridge still exports plans selected by `show`, preserving source positions. Search startup adds a prefix index; it does not require an RxNorm reimport.
+Documents without bindings keep the original JSON contract. Bound documents add `productBinding` and use request schema `2` or, with a pinned monograph, schema `3`. The bridge still exports plans selected by `show`, preserving source positions. Search startup adds a prefix index; it does not require an RxNorm reimport.
 
 The grammar and editor command live in the companion Langium repository. Both repositories must support explicit bindings before using them. For legacy brace syntax, product qualifiers remain quoted; new binding fields use colon syntax. See the [Langium grammar guide](https://github.com/bogdanparvu18/langium_dsl_lab/blob/main/clinical-dsl-demo/README.md), [product autocomplete guide](PRODUCT-AUTOCOMPLETE.md), and this repository's [colon example](examples/colon-help.clinical).
 
@@ -1276,7 +1276,7 @@ In the companion repository:
 - `checkMedicationAmount` validates positive finite amounts; completion suggestions do not restrict the accepted amounts.
 - `ClinicalDslValueConverter` preserves whitespace in unquoted strength and dose-form values.
 - `registerContextHelp` provides contextual editor help without inserting `?` into the document.
-- `checkProductQualifiers` checks the explicit strength/form pair and supported positive strength syntax.
+- `checkProductQualifiers` checks supported positive strength syntax and requires an explicit form for a supplied strength unless the exact RxCUI and product display are present.
 - `projectPlan` projects linked plan objects for Preview JSON.
 - `activate` starts the LanguageClient and registers editor functionality.
 - `registerRxNorm` connects commands and editor events to the local workflow.
