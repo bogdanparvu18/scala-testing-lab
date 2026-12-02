@@ -1110,7 +1110,22 @@ function Install-FreshRepo([string]$Name, [string]$BranchName, [string]$Reason) 
         if ($after -ne $expected) { throw "$Name clone does not match origin/$BranchName." }
         $cloneVerified = $true
         # Directory.Move refuses an existing destination, including a concurrent copy.
-        [IO.Directory]::Move($stage, $directory)
+        while ($true) {
+            $null = Resolve-ManagedPath $stage 'Temporary clone'
+            $null = Resolve-ManagedPath $directory $Name
+            if (Test-Path -LiteralPath $directory -ErrorAction Stop) { throw "Repository path appeared during setup: $directory. Existing files were preserved." }
+            try {
+                [IO.Directory]::Move($stage, $directory)
+                break
+            } catch [IO.IOException], [UnauthorizedAccessException] {
+                if (Test-Path -LiteralPath $directory -ErrorAction Stop) { throw }
+                Write-Warning "Cannot move '$stage' to '$directory': $($_.Exception.GetBaseException().Message)"
+                Write-Host 'Close applications using the temporary clone, or resolve the reported access problem. The verified clone is preserved if you stop.'
+                if (-not (Test-BootstrapInteractive)) { throw }
+                $reply = Read-Host 'Retry this move after releasing the folder? [y/N]'
+                if (([string]$reply).Trim() -notmatch '^(y|yes|d|da)$') { throw }
+            }
+        }
         return @{ repository = $Name; path = $directory; branch = $BranchName; before = $null; after = $after; action = 'clone'; backupPath = $null; reason = $Reason }
     } finally {
         if (Test-Path -LiteralPath $stage) {
