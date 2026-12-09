@@ -984,16 +984,14 @@ function Initialize-NewLocalPostgres([switch]$DirectStart) {
         Save-ManagedPostgresCluster $bin '' 'initializing'
         $passwordFile = Join-Path $directory 'initdb.password'
         try {
-            [IO.File]::WriteAllText($passwordFile, ('postgres' + [Environment]::NewLine), $Utf8)
+            [IO.File]::WriteAllText($passwordFile, "postgres`n", $Utf8)
             $initDb = Join-Path $bin 'initdb.exe'
             $dataDirectory = Join-Path $directory 'data'
             Run { & $initDb -D $dataDirectory --username $PgAdminUser --pwfile $passwordFile --encoding UTF8 --auth-host=scram-sha-256 --auth-local=scram-sha-256 } | Out-Host
             # Persist only this newly created cluster's settings so that later
             # starts and password recovery see the same port/loopback binding.
             $listenHost = if ($PgHost -eq '::1') { '::1' } else { '127.0.0.1' }
-            $config = [Environment]::NewLine + '# Aurora local laboratory' + [Environment]::NewLine +
-                "listen_addresses = '$listenHost'" + [Environment]::NewLine + "port = $Port" + [Environment]::NewLine
-            [IO.File]::AppendAllText((Join-Path $dataDirectory 'postgresql.conf'), $config, $Utf8)
+            [IO.File]::AppendAllText((Join-Path $dataDirectory 'postgresql.conf'), "`n# Aurora local laboratory`nlisten_addresses = '$listenHost'`nport = $Port`n", $Utf8)
             Save-ManagedPostgresCluster $bin '' 'ready'
         } finally { if ([IO.File]::Exists($passwordFile)) { [IO.File]::Delete($passwordFile) } }
         $managed = Get-ManagedPostgresCluster
