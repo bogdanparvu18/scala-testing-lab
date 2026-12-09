@@ -103,21 +103,34 @@ async function autocompleteStatus(settingsFile) {
     const settings = JSON.parse(await readFile(settingsFile, 'utf8'));
     if (settings['clinicalDsl.rxnorm.searchEnabled'] === false) return 'disabled';
     const release = settings['clinicalDsl.rxnorm.release'];
+    const query = 'auroracatalogreadinessprobe';
+    let url;
     try {
-        const url = new URL(settings['clinicalDsl.rxnorm.searchUrl'] || 'http://127.0.0.1:8765');
+        url = new URL(settings['clinicalDsl.rxnorm.searchUrl'] || 'http://127.0.0.1:8765');
         if (url.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(url.hostname)
-            || url.username || url.password) return 'unsupported-endpoint';
-        url.pathname = '/products';
-        url.search = new URLSearchParams({release, q: 'aspi', limit: '1'}).toString();
-        const response = await fetch(url, {signal: AbortSignal.timeout(2500), redirect: 'error'});
-        if (!response.ok) return 'unavailable';
-        const body = await response.json();
-        const item = body.items?.[0];
-        return body.schemaVersion === '1' && body.release === release && body.query === 'aspi'
-            && typeof item?.rxcui === 'string' && item.release === release ? 'ready' : 'unexpected-response';
+            || url.username || url.password || url.pathname !== '/' || url.search || url.hash) return 'unsupported-endpoint';
+    } catch {
+        return 'unsupported-endpoint';
+    }
+    // Exercise the protocol used by Tab, including the optional strength from
+    // the document. A fictional name avoids choosing a medication or fetching a PDF.
+    url.pathname = '/default-product';
+    url.search = new URLSearchParams({release, q: query, strength: '1 mg'}).toString();
+    let response;
+    try {
+        response = await fetch(url, {signal: AbortSignal.timeout(3000), redirect: 'manual',
+            headers: {Accept: 'application/json', 'X-Aurora-Client': 'vscode'}});
     } catch {
         return 'unavailable';
     }
+    const body = await response.json().catch(() => null);
+    if (response.status === 404 && body?.code === 'RXNORM_RELEASE_UNAVAILABLE') return 'release-unavailable';
+    if (response.status === 503 && body?.code === 'DPD_UNAVAILABLE') return 'dpd-unavailable';
+    if (response.status === 503 && body?.code === 'SEARCH_UNAVAILABLE') return 'catalog-unavailable';
+    if ((response.status === 404 && body?.code === 'NOT_FOUND')
+        || (response.status === 400 && body?.code === 'INVALID_DEFAULT_QUERY')) return 'incompatible-service';
+    return response.status === 200 && body?.release === release && body.query === query
+        && body.status === 'not-found' && body.item == null && body.regimenVerified === false ? 'ready' : 'unexpected-response';
 }
 
 const [mode, first, second] = process.argv.slice(2);
@@ -125,7 +138,16 @@ if (mode === 'lsp' && first && second) {
     await probeLanguageServer({serverPath: first, documentPath: second});
     console.log('PASS: Node language server initialize -> .clinical diagnostics -> clean shutdown');
 } else if (mode === 'autocomplete' && first) {
-    console.log(await autocompleteStatus(first));
+    const status = await autocompleteStatus(first);
+    const help = {
+        'incompatible-service': 'An older Scala service is listening. Stop its serve-products session or choose an unused clinicalDsl.rxnorm.searchUrl port, then rerun bootstrap.',
+        'release-unavailable': 'Check clinicalDsl.rxnorm.release and the RxNorm import in the PostgreSQL database used by the running Scala service.',
+        'dpd-unavailable': 'The running Scala service cannot find the Canadian DPD import. Check its PostgreSQL database and rerun bootstrap.',
+        'catalog-unavailable': 'The running Scala service could not complete its catalog query. Check its PostgreSQL connection and product-search logs.',
+        'unsupported-endpoint': 'Set clinicalDsl.rxnorm.searchUrl to an HTTP loopback origin such as http://127.0.0.1:8765.',
+        'unexpected-response': 'The listener returned an unexpected response for /default-product. Check clinicalDsl.rxnorm.searchUrl and the application using that port.'
+    };
+    console.log(help[status] ? status + ': ' + help[status] : status);
 } else {
     throw new Error('Expected lsp SERVER DOCUMENT or autocomplete SETTINGS.');
 }

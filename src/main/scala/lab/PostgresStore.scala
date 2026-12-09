@@ -309,6 +309,7 @@ final class PostgresStore private (config: PGConfig) extends TerminologyReposito
     */
   def catalogDefault(request: ProductSearchQuery): Task[CatalogDefaultResult] = use { c => transaction(c,true) {
     requireReady(c, request.release)
+    requireDpd(c)
     val maxFamilies = 12
     val lexical = query(c,"""SELECT p.rxcui,p.tty,p.display,bool_or(l.normalized=?) AS exact
       FROM rxnorm_lab.lexical_name l JOIN rxnorm_lab.rx_concept p ON p.release=l.release AND p.rxcui=l.rxcui
@@ -323,7 +324,6 @@ final class PostgresStore private (config: PGConfig) extends TerminologyReposito
     if families.isEmpty then CatalogDefaultResult.noMatch(request)
     else if families.size > maxFamilies then CatalogDefaultResult.ambiguous(request)
     else
-      requireDpd(c)
       val rows = mutable.Map.empty[RxConcept,CanadianRows]
       val exactBrand = exact match
         case Vector(brand) if brand.tty == "BN" => Some(brand)

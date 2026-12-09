@@ -973,7 +973,7 @@ async function ensureProductSearch() {
     }
     if (!running(record)) {
         if (await listening('127.0.0.1') || (url.hostname === 'localhost' && await listening('::1'))) {
-            throw Error('Autocomplete port ' + port + ' is occupied but /products is not ready. No process was replaced.');
+            throw Error('Autocomplete port ' + port + ' is occupied but /default-product did not respond. Inspect the listener and the Scala service logs: ' + stdout + ' and ' + stderr);
         }
         const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW;
         const out = fs.openSync(stdout, flags, 0o600);
@@ -998,7 +998,9 @@ async function ensureProductSearch() {
     const deadline = Date.now() + Number(startupTimeout) * 1000;
     while (Date.now() < deadline) {
         if (!running(record)) throw Error('Product-search process exited before readiness. Inspect ' + stderr);
-        if (probe() === 'ready') return 'ready';
+        const status = probe();
+        if (status === 'ready') return 'ready';
+        if (status !== 'unavailable') throw Error('RxNorm autocomplete probe returned ' + status + ' Inspect ' + stdout + ' and ' + stderr);
         await new Promise(resolve => setTimeout(resolve, 1000));
     }
     throw Error('Product-search startup timed out. The process was preserved; retry reuses it. Inspect ' + stdout + ' and ' + stderr);

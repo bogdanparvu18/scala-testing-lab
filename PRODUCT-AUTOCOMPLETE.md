@@ -29,6 +29,8 @@ Configure the companion VS Code extension:
 
 The service's PostgreSQL credentials come from its environment, not from the extension's SecretStorage. Both processes must point to the same database/release. Search can work without RXNSAT; validating manually supplied strength/form qualifiers still requires the matching product-attribute import.
 
+Bootstrap checks the same `/default-product` API used for Tab, using a fictional prefix and a mass qualifier. If bootstrap reports an incompatible service, inspect the process listening on the configured port and restart the matching Scala service. A PostgreSQL connection refusal during `serve-products` means that the service could not start. Check the PostgreSQL host and port used by the existing installation, then rerun bootstrap.
+
 ## Catalog prefix search API
 
 ```http
