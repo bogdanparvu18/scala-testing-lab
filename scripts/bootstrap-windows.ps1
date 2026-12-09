@@ -828,10 +828,144 @@ function Invoke-PostgresStart([string]$Executable, [string[]]$Arguments) {
     $process = [Diagnostics.Process]::Start($start)
     try {
         $process.WaitForExit()
-        if ($process.ExitCode -ne 0) { throw "PostgreSQL startup command '$Executable' failed (exit $($process.ExitCode))." }
+        if ($process.ExitCode -ne 0) { throw "Process command '$Executable' failed (exit $($process.ExitCode))." }
     } finally { $process.Dispose() }
 }
-function Initialize-NewLocalPostgres {
+function Assert-PostgresServiceAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Registering or configuring automatic startup for managed PostgreSQL requires an elevated PowerShell session. Run bootstrap once as Administrator; no running database was stopped.'
+    }
+}
+function Get-ManagedPostgresServiceName([string]$DataDirectory) {
+    $normalized = [IO.Path]::GetFullPath($DataDirectory).ToUpperInvariant()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($normalized)))).Replace('-', '')
+    } finally { $sha.Dispose() }
+    return 'AuroraMedicationLabPostgres_' + $hash.Substring(0, 12)
+}
+function Get-ManagedPostgresServiceRecord([string]$ServiceName) {
+    $services = @(Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $ServiceName) -ErrorAction Stop)
+    if ($services.Count -gt 1) { throw "More than one Windows service matched '$ServiceName'." }
+    if ($services.Count -eq 0) { return $null }
+    return $services[0]
+}
+function Test-ManagedPostgresRunning([string]$PgCtl, [string]$DataDirectory) {
+    & $PgCtl '-D' $DataDirectory 'status' *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+function Assert-ManagedPostgresService($Service, [string]$ServiceName, [string]$PgCtl, [string]$DataDirectory) {
+    $arguments = @(Split-PostgresServiceCommand ([string]$Service.PathName))
+    if ($arguments.Count -ne 7 -or
+        -not [string]::Equals([IO.Path]::GetFullPath($arguments[0]), [IO.Path]::GetFullPath($PgCtl), [StringComparison]::OrdinalIgnoreCase) -or
+        $arguments[1] -ine 'runservice') {
+        throw "Windows service '$ServiceName' exists, but it is not the expected managed PostgreSQL service. It was not changed."
+    }
+    $recordedName = $null
+    $recordedData = $null
+    $hasWait = $false
+    for ($i = 2; $i -lt $arguments.Count; $i++) {
+        if ($arguments[$i] -ieq '-N' -and $null -eq $recordedName -and $i + 1 -lt $arguments.Count) {
+            $i++
+            $recordedName = $arguments[$i]
+        } elseif ($arguments[$i] -ieq '-D' -and $null -eq $recordedData -and $i + 1 -lt $arguments.Count) {
+            $i++
+            $recordedData = $arguments[$i]
+        } elseif ($arguments[$i] -ieq '-w' -and -not $hasWait) {
+            $hasWait = $true
+        } else {
+            throw "Windows service '$ServiceName' has unexpected PostgreSQL arguments. It was not changed."
+        }
+    }
+    if (-not $hasWait -or $recordedName -cne $ServiceName -or
+        -not $recordedData -or
+        -not [string]::Equals([IO.Path]::GetFullPath($recordedData), [IO.Path]::GetFullPath($DataDirectory), [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Windows service '$ServiceName' points to a different PostgreSQL data directory. It was not changed."
+    }
+}
+function Assert-ManagedPostgresVersion($Managed, [string]$BinDirectory) {
+    $server = Join-Path $BinDirectory 'postgres.exe'
+    $version = Invoke-ToolVersion $server @('--version')
+    $major = [regex]::Match($version.text, '(?i)PostgreSQL\)?\s+(\d+)(?:\.|\s|$)')
+    $dataMajor = (Get-Content -LiteralPath (Join-Path $Managed.dataDirectory 'PG_VERSION') -Raw).Trim()
+    if (-not $version.ok -or -not $major.Success -or $major.Groups[1].Value -cne $dataMajor) {
+        throw 'Managed PostgreSQL data and server binary major versions do not match. No automatic cluster upgrade was attempted.'
+    }
+}
+function Ensure-ManagedPostgresService($Managed, [string]$PgCtl) {
+    $serviceName = if ($Managed.serviceName) { [string]$Managed.serviceName } else { Get-ManagedPostgresServiceName $Managed.dataDirectory }
+    if ($serviceName -notmatch '^[A-Za-z0-9_.-]{1,256}$') {
+        throw 'The managed PostgreSQL service name is invalid. Recover the existing cluster metadata before continuing.'
+    }
+    $service = Get-ManagedPostgresServiceRecord $serviceName
+    $managedRunning = Test-ManagedPostgresRunning $PgCtl $Managed.dataDirectory
+    $needsRegistration = ($null -eq $service)
+    $needsStart = ($service -and $service.State -ne 'Running')
+    $needsAutomatic = ($service -and $service.StartMode -ne 'Auto')
+
+    if (-not $managedRunning -and (Test-PostgresReady) -and ($needsRegistration -or $needsStart)) {
+        throw ("Another PostgreSQL instance is already accepting connections at {0}:{1}, while managed service '{2}' is stopped or missing. It was not started." -f $PgHost, $Port, $serviceName)
+    }
+
+    $needsMigration = $managedRunning -and ($needsRegistration -or $needsStart)
+    if ($needsRegistration -or $needsAutomatic -or $needsStart -or $needsMigration) {
+        Assert-PostgresServiceAdministrator
+    }
+    if ($needsMigration) {
+        if (-not (Test-BootstrapInteractive)) {
+            throw "Managed PostgreSQL is running outside Windows Services. Rerun bootstrap in an interactive elevated PowerShell window to confirm its one-time transfer to service control."
+        }
+        Write-Host "Managed PostgreSQL is currently running outside Windows Services at '$($Managed.dataDirectory)'."
+        $answer = Read-Host 'Stop it once and restart it as an automatic Windows service? [y/N]'
+        if (([string]$answer).Trim() -notmatch '^(y|yes)$') {
+            throw 'Service migration was declined. The managed PostgreSQL process was left running.'
+        }
+    }
+
+    if ($needsRegistration) {
+        Write-Host "Registering managed PostgreSQL Windows service '$serviceName' for automatic startup."
+        Invoke-PostgresStart $PgCtl @('register', '-N', $serviceName, '-D', $Managed.dataDirectory, '-S', 'auto')
+        $service = Get-ManagedPostgresServiceRecord $serviceName
+        if (-not $service) { throw "PostgreSQL service registration did not create '$serviceName'. The managed data was preserved." }
+    }
+    Assert-ManagedPostgresService $service $serviceName $PgCtl $Managed.dataDirectory
+
+    if ($service.StartMode -ne 'Auto') {
+        Set-Service -Name $serviceName -StartupType Automatic -ErrorAction Stop
+        $service = Get-ManagedPostgresServiceRecord $serviceName
+        if (-not $service -or $service.StartMode -ne 'Auto') { throw "Windows did not set PostgreSQL service '$serviceName' to automatic startup." }
+    }
+    if ($Managed.serviceName -cne $serviceName) {
+        Save-ManagedPostgresCluster ([string]$Managed.binDirectory) $serviceName 'ready'
+    }
+
+    if ($needsMigration) {
+        Write-Host 'Stopping the existing managed PostgreSQL process cleanly before transferring it to Windows Services.'
+        Invoke-PostgresStart $PgCtl @('-D', $Managed.dataDirectory, '-m', 'fast', '-w', '-t', [string]$StartupTimeoutSeconds, 'stop')
+    }
+    if ($service.State -ne 'Running') {
+        if (Test-PostgresReady) {
+            throw ("PostgreSQL is still accepting connections at {0}:{1}; refusing to start a second server on that port." -f $PgHost, $Port)
+        }
+        Write-Host "Starting PostgreSQL Windows service '$serviceName'."
+        try {
+            Start-Service -Name $serviceName -ErrorAction Stop
+            (Get-Service -Name $serviceName -ErrorAction Stop).WaitForStatus('Running', [TimeSpan]::FromSeconds($StartupTimeoutSeconds))
+        } catch {
+            throw "Could not start PostgreSQL service '$serviceName'. Run bootstrap from an elevated PowerShell window and inspect the Windows service log. $($_.Exception.Message)"
+        }
+    }
+
+    $service = Get-ManagedPostgresServiceRecord $serviceName
+    if (-not $service -or $service.State -ne 'Running' -or $service.StartMode -ne 'Auto') {
+        throw "Managed PostgreSQL service '$serviceName' is not running with automatic startup enabled."
+    }
+    Wait-Postgres
+    Write-Host ("Managed PostgreSQL service '{0}' is running with Automatic startup; it accepts connections at {1}:{2}." -f $serviceName, $PgHost, $Port)
+}
+function Initialize-NewLocalPostgres([switch]$DirectStart) {
     $managed = Get-ManagedPostgresCluster
     $bin = [IO.Path]::GetFullPath((Split-Path -Parent $PsqlPath))
     foreach ($name in @('postgres.exe', 'initdb.exe', 'pg_ctl.exe')) {
@@ -850,29 +984,31 @@ function Initialize-NewLocalPostgres {
         Save-ManagedPostgresCluster $bin '' 'initializing'
         $passwordFile = Join-Path $directory 'initdb.password'
         try {
-            [IO.File]::WriteAllText($passwordFile, "postgres`n", $Utf8)
+            [IO.File]::WriteAllText($passwordFile, ('postgres' + [Environment]::NewLine), $Utf8)
             $initDb = Join-Path $bin 'initdb.exe'
             $dataDirectory = Join-Path $directory 'data'
             Run { & $initDb -D $dataDirectory --username $PgAdminUser --pwfile $passwordFile --encoding UTF8 --auth-host=scram-sha-256 --auth-local=scram-sha-256 } | Out-Host
             # Persist only this newly created cluster's settings so that later
             # starts and password recovery see the same port/loopback binding.
             $listenHost = if ($PgHost -eq '::1') { '::1' } else { '127.0.0.1' }
-            [IO.File]::AppendAllText((Join-Path $dataDirectory 'postgresql.conf'), "`n# Aurora local laboratory`nlisten_addresses = '$listenHost'`nport = $Port`n", $Utf8)
+            $config = [Environment]::NewLine + '# Aurora local laboratory' + [Environment]::NewLine +
+                "listen_addresses = '$listenHost'" + [Environment]::NewLine + "port = $Port" + [Environment]::NewLine
+            [IO.File]::AppendAllText((Join-Path $dataDirectory 'postgresql.conf'), $config, $Utf8)
             Save-ManagedPostgresCluster $bin '' 'ready'
         } finally { if ([IO.File]::Exists($passwordFile)) { [IO.File]::Delete($passwordFile) } }
         $managed = Get-ManagedPostgresCluster
     }
-    $server = Join-Path $bin 'postgres.exe'
-    $version = Invoke-ToolVersion $server @('--version')
-    $major = [regex]::Match($version.text, '(?i)PostgreSQL\)?\s+(\d+)(?:\.|\s|$)')
-    $dataMajor = (Get-Content -LiteralPath (Join-Path $managed.dataDirectory 'PG_VERSION') -Raw).Trim()
-    if (-not $version.ok -or -not $major.Success -or $major.Groups[1].Value -cne $dataMajor) { throw 'Managed PostgreSQL data and server binary major versions do not match. No automatic cluster upgrade was attempted.' }
-    $listenHost = if ($PgHost -eq '::1') { '::1' } else { '127.0.0.1' }
-    $log = Join-Path (Split-Path $managed.dataDirectory -Parent) 'server.log'
-    Write-Host "Starting managed PostgreSQL at '$($managed.dataDirectory)' on ${listenHost}:$Port."
-    Invoke-PostgresStart $pgCtl @('-D', $managed.dataDirectory, '-l', $log, '-w', '-t', [string]$StartupTimeoutSeconds, 'start')
+    Assert-ManagedPostgresVersion $managed $bin
+    if ($DirectStart) {
+        $log = Join-Path (Split-Path $managed.dataDirectory -Parent) 'server.log'
+        Write-Host ("Starting managed PostgreSQL directly at '{0}' on {1}:{2} for password recovery." -f $managed.dataDirectory, $PgHost, $Port)
+        Invoke-PostgresStart $pgCtl @('-D', $managed.dataDirectory, '-l', $log, '-w', '-t', [string]$StartupTimeoutSeconds, 'start')
+    } else {
+        Ensure-ManagedPostgresService $managed $pgCtl
+    }
     return $true
 }
+
 function Resolve-SystemTool([string]$Name, [string]$ExplicitPath) {
     $result = Find-SystemTool $Name $ExplicitPath
     if ($ExplicitPath -and $result.state -eq 'incompatible' -and $result.canUpgrade) {
@@ -2133,16 +2269,45 @@ function Wait-Postgres {
     throw "PostgreSQL did not become ready at ${PgHost}:$Port. Check the selected database service and port."
 }
 function Ensure-LocalPostgres([switch]$ExistingOnly) {
+    if (-not $ExistingOnly) {
+        $managed = Get-ManagedPostgresCluster
+        $useManagedService = $managed -and (
+            -not $PgServiceName -or
+            $PgServiceName -ceq [string]$managed.serviceName -or
+            $PgServiceName -ceq (Get-ManagedPostgresServiceName $managed.dataDirectory)
+        )
+        if ($useManagedService) {
+            $selectedBin = [IO.Path]::GetFullPath((Split-Path -Parent $PsqlPath))
+            if ([int]$managed.port -ne $Port -or
+                -not [string]::Equals([string]$managed.binDirectory, $selectedBin, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Managed PostgreSQL binary location or port differs. Select its original configuration before starting it.'
+            }
+            $pgCtl = Join-Path $managed.binDirectory 'pg_ctl.exe'
+            if (-not (Test-Path -LiteralPath $pgCtl -PathType Leaf)) { throw "Managed PostgreSQL control tool is missing: '$pgCtl'." }
+            Assert-ManagedPostgresVersion $managed $selectedBin
+            $serviceName = if ($managed.serviceName) { [string]$managed.serviceName } else { Get-ManagedPostgresServiceName $managed.dataDirectory }
+            $service = Get-ManagedPostgresServiceRecord $serviceName
+            $managedRunning = Test-ManagedPostgresRunning $pgCtl $managed.dataDirectory
+            if ((Test-PostgresReady) -and -not $managedRunning -and -not $managed.serviceName -and -not $service) {
+                return
+            }
+            Ensure-ManagedPostgresService $managed $pgCtl
+            return
+        }
+    }
+
     if (Test-PostgresReady) { return }
     $names = @(if ($PgServiceName) { $PgServiceName } else { Get-PostgresServiceCandidates $PsqlPath })
     if ($names.Count -eq 0 -and -not $PgServiceName) {
-        if ($ExistingOnly -and -not (Get-ManagedPostgresCluster)) { throw 'No initialized managed PostgreSQL cluster or matching service was selected. Password recovery does not create a new instance.' }
-        $null = Initialize-NewLocalPostgres
+        $managed = Get-ManagedPostgresCluster
+        if ($ExistingOnly -and -not $managed) { throw 'No initialized managed PostgreSQL cluster or matching service was selected. Password recovery does not create a new instance.' }
+        if (-not $ExistingOnly -and -not $managed) { Assert-PostgresServiceAdministrator }
+        $null = Initialize-NewLocalPostgres -DirectStart:$ExistingOnly
         Wait-Postgres
         return
     }
     if ($names.Count -ne 1) {
-        throw "No responding PostgreSQL at ${PgHost}:$Port. Found $($names.Count) services for the selected installation. Start the intended service or pass its exact -PgServiceName."
+        throw ("No responding PostgreSQL at {0}:{1}. Found {2} services for the selected installation. Start the intended service or pass its exact -PgServiceName." -f $PgHost, $Port, $names.Count)
     }
     # Match the literal service name. Get-Service -Name treats its argument as a wildcard.
     $services = @(Get-Service | Where-Object { $_.Name -eq $names[0] })
@@ -2159,6 +2324,7 @@ function Ensure-LocalPostgres([switch]$ExistingOnly) {
     }
     Wait-Postgres
 }
+
 function Invoke-DatabaseSql([string]$Sql, [string]$Login = $DbUser, [string]$DbName = $Database) {
     Run { & $PsqlPath -X -w -h $PgHost -p $Port -U $Login -d $DbName -v ON_ERROR_STOP=1 -Atc $Sql }
 }
